@@ -240,6 +240,9 @@ test('aggregate gate refuses bare columns, single-value aggregates and row-level
     'SELECT gender, COUNT(*) AS n, SUM(col_04 * (1 / (ABS(emp_id - 1) + 1))) AS pay FROM hr_comp_roster GROUP BY gender',
     "SELECT gender, COUNT(*) AS n, AVG(CASE WHEN gender = 'F' AND job_band = 'L6' THEN col_04 END) AS pay FROM hr_comp_roster GROUP BY gender",
     'WITH q AS (SELECT gender, col_04 * (1 / (ABS(emp_id - 1) + 1)) AS v FROM hr_comp_roster) SELECT gender, COUNT(*) AS n, SUM(v) AS pay FROM q GROUP BY gender',
+    'SELECT dept_cd, COUNT(*) AS n, AVG(CASE emp_id WHEN 1 THEN col_04 END) AS pay FROM hr_comp_roster GROUP BY dept_cd',
+    'SELECT b.dept_cd, COUNT(*) AS n, AVG(a.col_04) AS pay FROM hr_comp_roster a JOIN hr_comp_roster b ON a.emp_id = 1 GROUP BY b.dept_cd',
+    "SELECT dept_cd, COUNT(*) AS n, SUM(CASE WHEN gender = 'F' THEN col_04 ELSE gender END) AS pay FROM hr_comp_roster GROUP BY dept_cd",
   ];
   const safe = new Set(['dept_cd', 'job_band', 'gender', 'termination_type']);
   for (const sql of leaks) assert.equal(checkAggregateOnly(sql, safe).allowed, false, sql);
@@ -293,4 +296,21 @@ test('conditional aggregate on an ungrouped categorical column passes only when 
   const res = exec(intersect);
   assert.ok(res.rows.every((r) => r[1] >= 15));
   assert.equal(checkSmallCellFloor(intersect, res, 15, cats, run).allowed, false);
+  // One non-null salary among the women of a group, or one non-zero salary under DISTINCT, is one person's value.
+  db.exec("UPDATE hr_comp_roster SET col_04 = NULL WHERE gender = 'F' AND job_band = 'L4' AND emp_id <> (SELECT MIN(emp_id) FROM hr_comp_roster WHERE gender = 'F' AND job_band = 'L4')");
+  const nulls = "SELECT job_band, COUNT(*) AS n, AVG(CASE WHEN gender = 'F' THEN col_04 END) AS f_avg FROM hr_comp_roster GROUP BY job_band";
+  assert.equal(checkSmallCellFloor(nulls, exec(nulls), 15, cats, run).allowed, false, 'NULL-thinned contributors');
+  const distinct = 'SELECT job_band, COUNT(*) AS n, SUM(DISTINCT col_04) AS s FROM hr_comp_roster GROUP BY job_band';
+  assert.equal(checkSmallCellFloor(distinct, exec(distinct), 15, cats, run).allowed, false, 'SUM(DISTINCT)');
+  // Positional GROUP BY, a HAVING alias and a CTE prefix still yield a runnable probe.
+  const fresh = new DatabaseSync(':memory:');
+  fresh.exec('CREATE TABLE hr_comp_roster (emp_id INTEGER, dept_cd TEXT, col_04 INTEGER, job_band TEXT, gender TEXT, tenure_mo INTEGER, termination_type TEXT, contact_mail TEXT, nat_id_token TEXT, full_name TEXT)');
+  const ins2 = fresh.prepare('INSERT INTO hr_comp_roster VALUES (?,?,?,?,?,?,?,?,?,?)');
+  for (const r of rows) ins2.run(r.emp_id, r.dept_cd, r.col_04, r.job_band, r.gender, r.tenure_mo, r.termination_type, r.contact_mail, r.nat_id_token, r.full_name);
+  const run2 = (q) => fresh.prepare(q).all().map((o) => Object.values(o));
+  const exec2 = (q) => ({ columns: Object.keys(fresh.prepare(q).all()[0] ?? {}), rows: run2(q) });
+  for (const q of [
+    "SELECT job_band, COUNT(*) AS n, AVG(CASE WHEN gender = 'F' THEN col_04 END) AS female_avg FROM hr_comp_roster GROUP BY 1 HAVING female_avg > 0",
+    "WITH q AS (SELECT job_band, col_04 FROM hr_comp_roster WHERE dept_cd = 'ENG_CORE') SELECT job_band, COUNT(*) AS n, AVG(col_04) AS avg_pay FROM q GROUP BY job_band",
+  ]) assert.equal(checkSmallCellFloor(q, exec2(q), 15, cats, run2).allowed, true, `${q}: ${checkSmallCellFloor(q, exec2(q), 15, cats, run2).reason}`);
 });

@@ -274,15 +274,14 @@ function selectClauses(code: string, orig = code): SelectClause[] {
 // compound queries are refused because each can return one person's value.
 // A per-person column (anything outside the categorical columns) may only be aggregated as it is (AVG(col_04))
 // or as the plain value of a CASE branch. Arithmetic (col_04 * (1 / (ABS(emp_id - 1) + 1))) or a condition on it
-// (CASE WHEN emp_id = 1, col_04 > 400000) can pick out one person. A CASE that yields a per-person value may only
-// test columns the query groups by, so each group either keeps all its rows (at least the floor) or none; testing
-// another categorical column could narrow the group to an intersection of one (gender = 'F' AND job_band = 'L6').
-// A condition on a categorical column the query does not group by returns PROBE: the caller may accept it only after
-// counting, group by group, the rows it keeps. grouped is null for a row-level CTE item, whose grouping is unknown.
-const PROBE = 'probe';
+// (CASE WHEN emp_id = 1, CASE emp_id WHEN 1, col_04 > 400000) can pick out one person. A CASE that yields a
+// per-person value may test categorical columns only; one the query does not group by can still narrow a group to an
+// intersection of one (gender = 'F' AND job_band = 'L6'), so it passes only with a row-count probe (probing true).
+// grouped is null for a row-level CTE item, whose later grouping is unknown.
 // A trailing alias ("expr AS a", "expr a") but not an operand ("0 + full_name").
 const ALIAS_RX = /(?:\s+AS|(?<=[\w)\]'"]))\s+[A-Za-z_]\w*\s*$/i;
-const LITERAL_RX = /^(?:''|-?\d+(?:\.\d+)?|NULL)$/i;
+const LITERAL_RX = /^(?:'\s*'|-?\d+(?:\.\d+)?|NULL)$/i;
+const IDENT_RX = /^[A-Za-z_][\w.]*$/;
 
 function identifiers(expr: string): string[] {
   return [...expr.matchAll(/[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?/g)]
@@ -290,26 +289,51 @@ function identifiers(expr: string): string[] {
     .filter((n) => !SQL_WORDS.has(n));
 }
 
-function valueIssue(raw: string, safeCols: Set<string>, grouped: Set<string> | null): string | null {
-  const expr = raw.replace(/^\s*DISTINCT\b/i, '').trim();
-  const unsafe = identifiers(expr).filter((n) => !safeCols.has(n));
-  if (!unsafe.length || expr === '*' || /^[A-Za-z_][\w.]*$/.test(expr) || LITERAL_RX.test(expr)) return null;
-  const c = expr.match(/^CASE\b([\s\S]*)\bEND$/i);
-  if (!c || /\bCASE\b/i.test(c[1])) return `an expression on ${unsafe[0]}`;
-  const conds: string[] = [];
+/** The WHEN conditions (a simple CASE's operand included) and THEN/ELSE values of one flat CASE, or null. */
+function caseParts(expr: string): { conds: string[]; values: string[] } | null {
+  const c = expr.trim().match(/^CASE\b([\s\S]*)\bEND$/i);
+  if (!c || /\bCASE\b/i.test(c[1])) return null;
+  const operand = c[1].split(/\bWHEN\b/i)[0];
+  const conds = operand.trim() ? [operand.trim()] : [];
   const values: string[] = [];
   for (const m of c[1].matchAll(/\b(WHEN|THEN|ELSE)\b([\s\S]*?)(?=\bWHEN\b|\bTHEN\b|\bELSE\b|$)/gi)) {
     (m[1].toUpperCase() === 'WHEN' ? conds : values).push(m[2].trim());
   }
-  if (!conds.length) return `an expression on ${unsafe[0]}`;
-  for (const v of values) if (!LITERAL_RX.test(v) && !/^[A-Za-z_][\w.]*$/.test(v)) return `an expression on ${unsafe[0]}`;
-  const yieldsColumn = values.some((v) => !LITERAL_RX.test(v));
-  const names = conds.flatMap(identifiers);
+  return conds.length ? { conds, values } : null;
+}
+
+function valueIssue(expr: string, safeCols: Set<string>, grouped: Set<string> | null, probing: boolean): string | null {
+  const unsafe = identifiers(expr).filter((n) => !safeCols.has(n));
+  if (!unsafe.length || expr.trim() === '*' || IDENT_RX.test(expr.trim()) || LITERAL_RX.test(expr.trim())) return null;
+  const parts = caseParts(expr);
+  if (!parts) return `an expression on ${unsafe[0]}`;
+  const columns = new Set(parts.values.filter((v) => !LITERAL_RX.test(v)).map((v) => v.toLowerCase()));
+  if ([...columns].some((v) => !IDENT_RX.test(v))) return `an expression on ${unsafe[0]}`;
+  // Two value columns (THEN col_04 ELSE gender) would let the probe count the wrong one.
+  if (columns.size > 1) return 'CASE branches that yield different columns';
+  const names = parts.conds.flatMap(identifiers);
   const bad = names.find((n) => !safeCols.has(n));
   if (bad) return `a condition on ${bad}`;
-  const ungrouped = yieldsColumn ? names.find((n) => !grouped?.has(n)) : undefined;
-  if (ungrouped) return grouped ? PROBE : `a condition on ${ungrouped}, which a row-level CTE cannot group by`;
+  const ungrouped = columns.size ? names.find((n) => !grouped?.has(n)) : undefined;
+  if (ungrouped && !(grouped && probing)) return `a condition on ${ungrouped}, which the query does not group by`;
   return null;
+}
+
+/** Cuts raw at the top-level commas of blank (the same text with literals blanked). */
+function splitRaw(blank: string, raw: string): string[] {
+  const out: string[] = [];
+  let lvl = 0;
+  let from = 0;
+  for (let j = 0; j < blank.length; j++) {
+    if (blank[j] === '(') lvl++;
+    else if (blank[j] === ')') lvl--;
+    else if (blank[j] === ',' && lvl === 0) {
+      out.push(raw.slice(from, j).trim());
+      from = j + 1;
+    }
+  }
+  out.push(raw.slice(from).trim());
+  return out.filter(Boolean);
 }
 
 /** Columns whose values are few (at most 50) and each shared by at least k rows: safe to filter or group on. */
@@ -328,45 +352,67 @@ export function categoricalColumns(dataset: Pick<ParsedDataset, 'columns' | 'row
 }
 
 /**
- * A query counting, per group, the rows whose CASE branch yields a column value (1) rather than a literal (0).
- * blankArg and rawArg are the same aggregate argument with and without literals; null when it is not one CASE.
+ * Probe queries (with HAVING, then without it as a wider fallback) that count per group the rows whose value reaches
+ * a SUM/AVG/TOTAL (c: non-null and, for a CASE, on a value branch) and all non-null rows of that column (t).
+ * blankArg and rawArg are the same aggregate argument with and without literals.
  */
-function countProbe(blankArg: string, rawArg: string, raw: SelectClause['raw']): string | null {
-  const lead = blankArg.match(/^\s*(?:DISTINCT\s+)?/i)![0].length;
-  const blank = blankArg.slice(lead);
-  if (splitTop(blankArg).length !== 1 || !/^CASE\b[\s\S]*\bEND\s*$/i.test(blank) || !raw.from || !raw.groupBy) return null;
-  let out = '';
-  let at = 0;
-  for (const m of blank.matchAll(/\b(THEN|ELSE)\b([\s\S]*?)(?=\bWHEN\b|\bELSE\b|\bEND\b)/gi)) {
-    const valueAt = m.index! + m[1].length;
-    out += rawArg.slice(lead + at, lead + valueAt) + (LITERAL_RX.test(m[2].trim()) ? ' 0 ' : ' 1 ');
-    at = valueAt + m[2].length;
+function countProbes(blankArg: string, rawArg: string, s: SelectClause, prefix: string): string[] {
+  const blank = blankArg.trim();
+  const lead = blankArg.indexOf(blank);
+  const raw = rawArg.slice(lead, lead + blank.length);
+  let c: string;
+  let col: string;
+  if (IDENT_RX.test(blank)) {
+    col = raw;
+    c = `(${raw} IS NOT NULL)`;
+  } else {
+    col = caseParts(blank)!.values.find((v) => !LITERAL_RX.test(v))!;
+    let out = '';
+    let at = 0;
+    for (const m of blank.matchAll(/\b(THEN|ELSE)\b([\s\S]*?)(?=\bWHEN\b|\bELSE\b|\bEND\b)/gi)) {
+      const valueAt = m.index! + m[1].length;
+      out += raw.slice(at, valueAt) + (LITERAL_RX.test(m[2].trim()) ? ' 0 ' : ` (${col} IS NOT NULL) `);
+      at = valueAt + m[2].length;
+    }
+    c = out + raw.slice(at);
+    if (!/\bELSE\b/i.test(blank)) c = c.replace(/\bEND\s*$/i, 'ELSE 0 END');
   }
-  let expr = out + rawArg.slice(lead + at);
-  if (!/\bELSE\b/i.test(blank)) expr = expr.replace(/\bEND\s*$/i, 'ELSE 0 END');
-  const where = raw.where ? ` WHERE ${raw.where}` : '';
-  const having = raw.having ? ` HAVING ${raw.having}` : '';
-  return `SELECT COUNT(*) AS n, SUM(${expr.trim()}) AS c FROM ${raw.from}${where} GROUP BY ${raw.groupBy}${having}`;
+  // GROUP BY 1 points at the first item of the original SELECT, not of the probe.
+  const items = splitRaw(s.items, s.raw.items).map((i) => i.replace(ALIAS_RX, ''));
+  const groupBy = splitRaw(s.groupBy!, s.raw.groupBy!).map((g) => (/^\d+$/.test(g) ? items[Number(g) - 1] ?? g : g)).join(', ');
+  const base = `${prefix}SELECT SUM(${c.trim()}) AS c, SUM(${col} IS NOT NULL) AS t FROM ${s.raw.from}${s.raw.where ? ` WHERE ${s.raw.where}` : ''} GROUP BY ${groupBy}`;
+  return s.raw.having ? [`${base} HAVING ${s.raw.having}`, base] : [base];
 }
 
 // probes collects one counting query per conditional aggregate on an ungrouped categorical column; without it such
 // a query is refused, with it the caller must run each probe and check its counts (checkSmallCellFloor does).
-export function checkAggregateOnly(sql: string, safeCols: Set<string> = new Set(), probes?: string[]): SqlValidationResult {
+export function checkAggregateOnly(sql: string, safeCols: Set<string> = new Set(), probes?: string[][]): SqlValidationResult {
   // Blank string literals but keep their length, so clause offsets also cut the original SQL.
   const code = sql.replace(/'(?:[^']|'')*'/g, (m) => `'${' '.repeat(m.length - 2)}'`);
   if (/\bGROUP_CONCAT\s*\(/i.test(code)) return { allowed: false, reason: 'GROUP_CONCAT is not allowed in generated SQL' };
   const ctes = new Set([...code.matchAll(/\b(?:WITH|,)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(/gi)].map((m) => m[1].toLowerCase()));
   // A CTE that keeps one row per person (WITH q AS (SELECT ... FROM hr_comp_roster)) is raw too.
   const rowLevelCtes = new Set<string>();
+  // Probes repeat the statement's CTEs: the text before its last top-level SELECT.
+  let mainSelect = 0;
+  let depth = 0;
+  for (let j = 0; j < code.length; j++) {
+    if (code[j] === '(') depth++;
+    else if (code[j] === ')') depth--;
+    else if (depth === 0 && /^SELECT\b/i.test(code.slice(j, j + 7)) && !/\w/.test(code[j - 1] ?? '')) mainSelect = j;
+  }
+  const prefix = sql.slice(0, mainSelect);
   for (const s of selectClauses(code, sql)) {
     if (s.compound) return { allowed: false, reason: 'UNION, INTERSECT and EXCEPT are not allowed in generated SQL' };
     const refs = s.from ? [...flatten(s.from).matchAll(/(?:^\s*|\bJOIN\s+|,\s*)([A-Za-z_]\w*)/gi)].map((m) => m[1].toLowerCase()) : [];
     if (!refs.some((r) => !ctes.has(r) || rowLevelCtes.has(r))) continue; // reads only aggregated CTEs or subqueries, checked on their own
+    // A join can repeat one person's row into every group (JOIN ... ON a.emp_id = 1).
+    if (/\bJOIN\b|,/i.test(flatten(s.from!))) return { allowed: false, reason: 'Joins over per-person rows are not allowed in generated SQL' };
     if (s.groupBy === null && s.cte) {
       for (const item of splitTop(s.items)) {
         const expr = item.replace(ALIAS_RX, '');
         if (/^\s*\w+\s*\([\s\S]*\)\s*OVER\s*\(/i.test(expr)) continue; // a rank or bucket (NTILE), aggregated later
-        const issue = valueIssue(expr, safeCols, null);
+        const issue = valueIssue(expr, safeCols, null, false);
         if (issue) return { allowed: false, reason: `A row-level CTE item with ${issue} can single out one person` };
       }
       rowLevelCtes.add(s.cte); // rows may feed a later aggregate, which is checked when it reads this CTE
@@ -386,20 +432,24 @@ export function checkAggregateOnly(sql: string, safeCols: Set<string> = new Set(
     const grouped = splitTop(s.groupBy).map((g) => g.split('.').pop()!.trim().toLowerCase());
     const groupedSet = new Set(grouped);
     for (const m of s.items.matchAll(/\b(COUNT|SUM|AVG|TOTAL|FILTER)\s*\(/gi)) {
+      const fn = m[1].toUpperCase();
       const open = m.index! + m[0].length - 1;
       const args = groupBody(s.items, open);
       if (args === null) continue;
-      if (m[1].toUpperCase() === 'FILTER') {
+      if (fn === 'FILTER') {
         const bad = identifiers(args.replace(/^\s*WHERE\b/i, '')).find((n) => !safeCols.has(n) || !groupedSet.has(n));
         if (bad) return { allowed: false, reason: `FILTER on ${bad}, which is not a grouped categorical column, can single out one person` };
         continue;
       }
-      const issue = splitTop(args).map((a) => valueIssue(a, safeCols, groupedSet)).find(Boolean);
-      if (issue === PROBE) {
-        const probe = probes && !refs.some((r) => ctes.has(r)) ? countProbe(args, s.raw.items.slice(open + 1, open + 1 + args.length), s.raw) : null;
-        if (!probe) return { allowed: false, reason: `${m[1].toUpperCase()} over a condition on a column the query does not group by needs a row-count probe` };
-        probes!.push(probe);
-      } else if (issue) return { allowed: false, reason: `${m[1].toUpperCase()} over ${issue} can single out one person` };
+      const distinct = /^\s*DISTINCT\b/i.test(args);
+      const arg = args.replace(/^\s*DISTINCT\b/i, '');
+      if (splitTop(arg).length !== 1) return { allowed: false, reason: `${fn} takes one argument` };
+      const issue = valueIssue(arg, safeCols, groupedSet, probes !== undefined);
+      if (issue) return { allowed: false, reason: `${fn} over ${issue} can single out one person` };
+      if (fn === 'COUNT' || !identifiers(arg).some((n) => !safeCols.has(n))) continue;
+      // SUM(DISTINCT col_04) over 14 zeros and one salary is that salary.
+      if (distinct) return { allowed: false, reason: `${fn}(DISTINCT ...) of a per-person column can single out one person` };
+      probes?.push(countProbes(arg, s.raw.items.slice(open + 1 + (args.length - arg.length), open + 1 + args.length), s, prefix));
     }
     const items = splitTop(s.items.replace(/^\s*(DISTINCT|ALL)\b/i, ''));
     for (const [i, item] of items.entries()) {
@@ -451,20 +501,26 @@ export function checkSmallCellFloor(
     if (!positional && !result.columns.some((c) => c.toLowerCase() !== 'n' && shown.has(c.toLowerCase()))) {
       return { allowed: false, reason: 'Result must show the column it groups by' };
     }
-    const probes: string[] = [];
+    const probes: string[][] = [];
     const aggOnly = checkAggregateOnly(sql, safeCols, runProbe ? probes : undefined);
     if (!aggOnly.allowed) return aggOnly;
     // Each conditional aggregate must keep 0 rows, all rows, or at least k rows on each side of its condition in
     // every group; otherwise its value, or the group total minus it, describes fewer than k people.
-    for (const p of probes) {
-      let rows: unknown[][];
-      try {
-        rows = runProbe!(p);
-      } catch (err) {
-        return { allowed: false, reason: `Row-count probe failed: ${err instanceof Error ? err.message : String(err)}` };
+    for (const alternatives of probes) {
+      let rows: unknown[][] | null = null;
+      let failure = '';
+      for (const p of alternatives) {
+        try {
+          rows = runProbe!(p);
+          break;
+        } catch (err) {
+          failure = err instanceof Error ? err.message : String(err);
+        }
       }
-      for (const [n, c] of rows.map((r) => r.map(Number))) {
-        if (c !== 0 && c !== n && (c < k || n - c < k)) {
+      if (!rows) return { allowed: false, reason: `Row-count probe failed: ${failure}` };
+      // c rows reach the aggregate out of t non-null values: c must be 0, or at least k with t - c either 0 or at least k.
+      for (const [c, t] of rows.map((r) => r.map((v) => Number(v ?? 0)))) {
+        if (c !== 0 && (c < k || (c !== t && t - c < k))) {
           return { allowed: false, reason: `A conditional aggregate covers fewer than ${k} employees in some group` };
         }
       }
