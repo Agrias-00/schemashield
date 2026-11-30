@@ -9,7 +9,7 @@ import {
   inferDeterministicColumnMeta,
   sha256HexSync,
 } from '../src/lib/privacy.ts';
-import { SQL_RECIPES, validateReadOnlySql, checkSmallCellFloor, checkQuestionCoverage } from '../src/lib/sqlEngine.ts';
+import { SQL_RECIPES, validateReadOnlySql, checkSmallCellFloor, checkQuestionCoverage, checkAggregateOnly } from '../src/lib/sqlEngine.ts';
 import { formatBriefJson, formatBriefMarkdown } from '../src/lib/briefExport.ts';
 import { deriveChartSpec } from '../src/lib/chartData.ts';
 
@@ -213,4 +213,38 @@ test('question coverage gate rejects SQL that drops named cohorts or the asked m
   assert.equal(checkQuestionCoverage(good, q, shares).allowed, true);
   // the vetted hero recipe passes its own question
   assert.equal(checkQuestionCoverage(SQL_RECIPES[0].sql, SQL_RECIPES[0].question, shares).allowed, true);
+});
+
+test('aggregate gate refuses bare columns, single-value aggregates and row-level reads', () => {
+  const leaks = [
+    'SELECT dept_cd, full_name, col_04, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd',
+    'SELECT dept_cd, 0 + col_04 AS x, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd',
+    'SELECT dept_cd, MAX(col_04) AS top, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd',
+    'SELECT dept_cd, MIN(full_name) AS who, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd',
+    'SELECT *, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd',
+    'SELECT full_name, col_04, COUNT(*) OVER () AS n FROM hr_comp_roster',
+    'SELECT dept_cd, GROUP_CONCAT(full_name) AS names, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd',
+    'WITH a AS (SELECT dept_cd, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd) SELECT a.dept_cd, a.n, h.full_name FROM a JOIN hr_comp_roster h ON h.dept_cd = a.dept_cd',
+    'SELECT dept_cd, (SELECT full_name FROM hr_comp_roster GROUP BY full_name LIMIT 1) AS who, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd',
+    'SELECT dept_cd, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd UNION SELECT full_name, 99 FROM hr_comp_roster',
+    'WITH q AS (SELECT full_name, dept_cd FROM hr_comp_roster) SELECT dept_cd, full_name, COUNT(*) AS n FROM q GROUP BY dept_cd',
+    'WITH q AS (SELECT full_name, COUNT(*) OVER () AS n FROM hr_comp_roster) SELECT * FROM q',
+  ];
+  for (const sql of leaks) assert.equal(checkAggregateOnly(sql).allowed, false, sql);
+  const fine = [
+    'SELECT dept_cd, COUNT(*) AS n, AVG(col_04) AS avg_salary FROM hr_comp_roster GROUP BY dept_cd HAVING COUNT(*) >= 15',
+    "SELECT job_band AS band, gender, COUNT(*) AS n, ROUND(AVG(CASE WHEN gender = 'F' THEN col_04 END), 0) AS f_avg FROM hr_comp_roster GROUP BY job_band, gender",
+    'SELECT job_band, COUNT(*) AS n FROM hr_comp_roster GROUP BY 1',
+  ];
+  for (const sql of fine) assert.equal(checkAggregateOnly(sql).allowed, true, sql);
+  // Every vetted recipe would also pass if a model wrote it.
+  for (const r of SQL_RECIPES) assert.equal(checkAggregateOnly(r.sql).allowed, true, `recipe ${r.id}: ${checkAggregateOnly(r.sql).reason}`);
+});
+
+test('canary catches a 5-digit salary written with $ and a thousands separator', () => {
+  const rows = [{ full_name: 'Kim Seo-yeon', col_04: 95000 }, { full_name: 'Lee Min-ho', col_04: 182400 }];
+  const index = buildLocalCellIndex(rows, ['full_name', 'col_04']);
+  assert.equal(checkOutboundPayload('Who earns 95000 in ENG_CORE?', index).ok, false);
+  assert.equal(checkOutboundPayload('Who earns $95,000?', index).ok, false);
+  assert.equal(checkOutboundPayload('Average pay by level since 2024?', index).ok, true);
 });

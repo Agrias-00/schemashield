@@ -141,6 +141,9 @@ export function inferDeterministicColumnMeta(dataset: ParsedDataset): Record<str
   return out;
 }
 
+// Salaries are 5-6 digits; 4-digit numbers (years) stay out so a question naming a year still passes.
+const LONG_NUMBER_RX = /^\d{5,}(\.\d+)?$/;
+
 export function buildLocalCellIndex(rows: GenericRow[], columns: string[]): LocalCellIndex {
   const hashes = new Set<string>();
   const freq = new Map<string, Map<string, number>>();
@@ -158,7 +161,7 @@ export function buildLocalCellIndex(rows: GenericRow[], columns: string[]): Loca
   for (const r of rows) {
     for (const col of columns) {
       const val = String(r[col] ?? '').trim();
-      if (val.length < 6) continue;
+      if (val.length < 6 && !LONG_NUMBER_RX.test(val)) continue;
       const count = freq.get(col)?.get(val) ?? 0;
       const isIdentifierCol = PII_COL_NAME_RX.test(col) || typeof r[col] === 'number';
       if (isIdentifierCol || count < BUCKET_FLOOR || KNOWN_PII_RX.test(val)) {
@@ -259,7 +262,10 @@ export function checkOutboundPayload(text: string, cellIndex: LocalCellIndex): C
 
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    if (w.length >= 6 && cellIndex.hashes.has(sha256HexSync(w.toLowerCase()))) {
+    // "$95,000" is checked as 95000.
+    const num = w.replace(/^\$/, '').replace(/,(?=\d{3}(\D|$))/g, '');
+    const key = LONG_NUMBER_RX.test(num) ? num : w;
+    if ((key.length >= 6 || LONG_NUMBER_RX.test(key)) && cellIndex.hashes.has(sha256HexSync(key.toLowerCase()))) {
       leaks.push(w);
     }
     if (i + 1 < words.length) {

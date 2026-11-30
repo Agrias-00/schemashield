@@ -158,6 +158,150 @@ export function checkQuestionCoverage(
 
 export class SmallCellError extends Error {}
 
+// Names that may appear in a SELECT item without being columns.
+const SQL_WORDS = new Set(
+  'case when then else end and or not null is in as cast real integer text numeric float round abs coalesce ifnull nullif iif like between distinct true false lower upper length substr trim min max printf'.split(' '),
+);
+
+/** Content of the parenthesised group opening at s[open] (exclusive), or null when unbalanced. */
+function groupBody(s: string, open: number): string | null {
+  let lvl = 0;
+  for (let j = open; j < s.length; j++) {
+    if (s[j] === '(') lvl++;
+    else if (s[j] === ')' && --lvl === 0) return s.slice(open + 1, j);
+  }
+  return null;
+}
+
+/** Splits on commas outside parentheses. */
+function splitTop(s: string): string[] {
+  const parts: string[] = [];
+  let lvl = 0;
+  let cur = '';
+  for (const ch of s) {
+    if (ch === '(') lvl++;
+    else if (ch === ')') lvl--;
+    if (ch === ',' && lvl === 0) {
+      parts.push(cur);
+      cur = '';
+    } else cur += ch;
+  }
+  parts.push(cur);
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
+
+/** Keeps the parentheses but blanks what is inside them, so nested queries do not count as this level. */
+function flatten(s: string): string {
+  let lvl = 0;
+  let out = '';
+  for (const ch of s) {
+    if (ch === ')') lvl--;
+    out += lvl > 0 && ch !== ')' ? ' ' : ch;
+    if (ch === '(') lvl++;
+  }
+  return out;
+}
+
+/** Removes every call whose name matches rx (name and arguments). */
+function stripCalls(s: string, rx: RegExp): string {
+  let out = s;
+  for (let m = out.match(rx); m && m.index !== undefined; m = out.match(rx)) {
+    const open = m.index + m[0].length - 1;
+    const body = groupBody(out, open);
+    if (body === null) break;
+    out = out.slice(0, m.index) + ' ' + out.slice(open + body.length + 2);
+  }
+  return out;
+}
+
+interface SelectClause {
+  /** Name of the CTE whose body this SELECT is, if any. */
+  cte: string | null;
+  items: string;
+  from: string | null;
+  groupBy: string | null;
+  compound: boolean;
+}
+
+/** Each SELECT in the statement with its own clauses (nested queries are listed separately). */
+function selectClauses(code: string): SelectClause[] {
+  const out: SelectClause[] = [];
+  for (const m of code.matchAll(/\bSELECT\b/gi)) {
+    const start = m.index! + m[0].length;
+    let lvl = 0;
+    let end = code.length;
+    for (let j = start; j < code.length; j++) {
+      if (code[j] === '(') lvl++;
+      else if (code[j] === ')' && lvl-- === 0) {
+        end = j;
+        break;
+      }
+    }
+    const body = code.slice(start, end);
+    const flat = flatten(body);
+    const kw = [...flat.matchAll(/\b(FROM|WHERE|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|WINDOW|UNION|INTERSECT|EXCEPT)\b/gi)];
+    const clause = (name: string) => {
+      const k = kw.findIndex((x) => x[1].replace(/\s+/g, ' ').toUpperCase() === name);
+      if (k < 0) return null;
+      return body.slice(kw[k].index! + kw[k][0].length, k + 1 < kw.length ? kw[k + 1].index! : body.length);
+    };
+    out.push({
+      cte: code.slice(0, m.index).match(/\b([A-Za-z_]\w*)\s+AS\s*\(\s*$/i)?.[1].toLowerCase() ?? null,
+      items: body.slice(0, kw.length ? kw[0].index! : body.length),
+      from: clause('FROM'),
+      groupBy: clause('GROUP BY'),
+      compound: kw.some((x) => /UNION|INTERSECT|EXCEPT/i.test(x[1])),
+    });
+  }
+  return out;
+}
+
+// SQLite returns a "bare" column of an aggregate query from an arbitrary row of the group, so
+// SELECT dept_cd, full_name, COUNT(*) AS n ... GROUP BY dept_cd would pass the row floor and still print a name.
+// Every SELECT that reads the raw table must therefore aggregate, and each of its items must be a grouped
+// column, a literal or a COUNT/SUM/AVG/TOTAL; MIN/MAX of one column, windows over raw rows, GROUP_CONCAT and
+// compound queries are refused because each can return one person's value.
+export function checkAggregateOnly(code: string): SqlValidationResult {
+  if (/\bGROUP_CONCAT\s*\(/i.test(code)) return { allowed: false, reason: 'GROUP_CONCAT is not allowed in generated SQL' };
+  const ctes = new Set([...code.matchAll(/\b(?:WITH|,)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(/gi)].map((m) => m[1].toLowerCase()));
+  // A CTE that keeps one row per person (WITH q AS (SELECT ... FROM hr_comp_roster)) is raw too.
+  const rowLevelCtes = new Set<string>();
+  for (const s of selectClauses(code)) {
+    if (s.compound) return { allowed: false, reason: 'UNION, INTERSECT and EXCEPT are not allowed in generated SQL' };
+    const refs = s.from ? [...flatten(s.from).matchAll(/(?:^\s*|\bJOIN\s+|,\s*)([A-Za-z_]\w*)/gi)].map((m) => m[1].toLowerCase()) : [];
+    if (!refs.some((r) => !ctes.has(r) || rowLevelCtes.has(r))) continue; // reads only aggregated CTEs or subqueries, checked on their own
+    if (s.groupBy === null && s.cte) {
+      rowLevelCtes.add(s.cte); // rows may feed a later aggregate, which is checked when it reads this CTE
+      continue;
+    }
+    if (s.groupBy === null) return { allowed: false, reason: 'A SELECT over the raw table must GROUP BY' };
+    // A window over raw rows (COUNT(*) OVER ()) keeps one output row per person; over a CTE of aggregates it is fine.
+    if (/\bOVER\s*(\(|[A-Za-z_])/i.test(s.items)) return { allowed: false, reason: 'Window functions over the raw table are not allowed' };
+    for (const m of s.items.matchAll(/\b(MIN|MAX)\s*\(/gi)) {
+      const args = groupBody(s.items, m.index! + m[0].length - 1);
+      if (args !== null && splitTop(args).length === 1) {
+        return { allowed: false, reason: `${m[1].toUpperCase()} of one column returns one person's value` };
+      }
+    }
+    const grouped = splitTop(s.groupBy).map((g) => g.split('.').pop()!.trim().toLowerCase());
+    const items = splitTop(s.items.replace(/^\s*(DISTINCT|ALL)\b/i, ''));
+    for (const [i, item] of items.entries()) {
+      if (grouped.includes(String(i + 1))) continue;
+      // Drop a trailing alias ("expr AS a", "expr a") but not an operand ("0 + full_name").
+      const expr = item.replace(/(?:\s+AS|(?<=[\w)\]'"]))\s+[A-Za-z_]\w*\s*$/i, '');
+      if (/(^|\.)\*$/.test(expr.trim())) return { allowed: false, reason: 'SELECT * is not allowed in an aggregate query' };
+      const rest = stripCalls(expr, /\b(COUNT|SUM|AVG|TOTAL)\s*\(/i);
+      for (const id of rest.matchAll(/[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?/g)) {
+        const name = id[0].split('.').pop()!.toLowerCase();
+        if (!SQL_WORDS.has(name) && !grouped.includes(name)) {
+          return { allowed: false, reason: `${name} is neither grouped nor aggregated, so it would show one row's value` };
+        }
+      }
+    }
+  }
+  return { allowed: true };
+}
+
 const normSql = (s: string) => s.replace(/\s+/g, ' ').trim().replace(/;+$/, '');
 const VETTED_SQL = new Set(SQL_RECIPES.map((r) => normSql(r.sql)));
 
@@ -188,6 +332,8 @@ export function checkSmallCellFloor(
     if (!positional && !result.columns.some((c) => c.toLowerCase() !== 'n' && shown.has(c.toLowerCase()))) {
       return { allowed: false, reason: 'Result must show the column it groups by' };
     }
+    const aggOnly = checkAggregateOnly(code);
+    if (!aggOnly.allowed) return aggOnly;
   }
   const nIdx = result.columns.findIndex((c) => c.toLowerCase() === 'n');
   if (nIdx < 0) return { allowed: false, reason: 'Result has no n column' };
