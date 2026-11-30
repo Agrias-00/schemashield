@@ -40,6 +40,15 @@ For Chrome Desktop on-device inference (`v139+`):
 1. Open `chrome://flags/#prompt-api-for-gemini-nano-multimodal-input`, set it to **Enabled**, and relaunch Chrome.
 2. Click **Prepare On-Device Model** in the top bar (or run `await LanguageModel.create()` in DevTools).
 
+## Known Limitations
+
+The small-cell floor (`k >= 15` rows per result row) is a guard on model-written SQL, not a formal privacy proof. A post-submission review reproduced two queries it lets through on the synthetic roster:
+
+- **Differencing**: the same `SUM` run twice, once with one `emp_id` excluded, returns two passing aggregates whose difference is that employee's salary.
+- **Intersections inside conditional counts**: `COUNT(CASE WHEN ... AND ... AND ... THEN 1 END)` can report a cell smaller than 15 when each condition alone is common.
+
+Closing these needs query auditing across calls or noise (differential privacy), which this demo does not implement. Use it on real payroll data only with that in mind.
+
 ## Tests & Verification
 
 ```bash
