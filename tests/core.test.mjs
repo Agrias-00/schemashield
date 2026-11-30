@@ -314,3 +314,39 @@ test('conditional aggregate on an ungrouped categorical column passes only when 
     "WITH q AS (SELECT job_band, col_04 FROM hr_comp_roster WHERE dept_cd = 'ENG_CORE') SELECT job_band, COUNT(*) AS n, AVG(col_04) AS avg_pay FROM q GROUP BY job_band",
   ]) assert.equal(checkSmallCellFloor(q, exec2(q), 15, cats, run2).allowed, true, `${q}: ${checkSmallCellFloor(q, exec2(q), 15, cats, run2).reason}`);
 });
+
+test('review-3 bypasses: quoted names, value-copying windows, renamed categoricals, cross-aggregate cells, NULL-thinned vetted recipes', () => {
+  const { rows, dataset } = generateSyntheticHrDataset(10000);
+  const cats = categoricalColumns(dataset);
+  const mk = () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE hr_comp_roster (emp_id INTEGER, dept_cd TEXT, col_04 INTEGER, job_band TEXT, gender TEXT, tenure_mo INTEGER, termination_type TEXT, contact_mail TEXT, nat_id_token TEXT, full_name TEXT)');
+    const ins = db.prepare('INSERT INTO hr_comp_roster VALUES (?,?,?,?,?,?,?,?,?,?)');
+    for (const r of rows) ins.run(r.emp_id, r.dept_cd, r.col_04, r.job_band, r.gender, r.tenure_mo, r.termination_type, r.contact_mail, r.nat_id_token, r.full_name);
+    const run = (q) => db.prepare(q).all().map((o) => Object.values(o));
+    return { db, run, exec: (q) => ({ columns: Object.keys(db.prepare(q).all()[0] ?? {}), rows: run(q) }) };
+  };
+  // A quoted table or column is read as its bare name.
+  assert.equal(checkAggregateOnly('SELECT dept_cd, "full_name", COUNT(*) AS n FROM "hr_comp_roster" GROUP BY dept_cd', cats).allowed, false);
+  assert.equal(validateReadOnlySql('SELECT COUNT(*) AS n FROM "payroll_private" GROUP BY 1', new Set(['hr_comp_roster'])).allowed, false);
+  // FIRST_VALUE copies one person's salary onto every row; NTILE stays allowed.
+  assert.equal(checkAggregateOnly('WITH q AS (SELECT job_band, FIRST_VALUE(col_04) OVER (ORDER BY emp_id) AS v FROM hr_comp_roster) SELECT job_band, COUNT(*) AS n, AVG(v) AS pay FROM q GROUP BY job_band', cats).allowed, false);
+  assert.equal(checkAggregateOnly('WITH q AS (SELECT job_band, NTILE(4) OVER (ORDER BY col_04) AS qt FROM hr_comp_roster) SELECT job_band, qt, COUNT(*) AS n FROM q GROUP BY job_band, qt', cats).allowed, true);
+  // col_04 AS gender would be grouped as if it were the categorical column.
+  assert.equal(checkAggregateOnly('WITH q AS (SELECT job_band, col_04 AS gender FROM hr_comp_roster) SELECT job_band, gender, COUNT(*) AS n FROM q GROUP BY job_band, gender', cats).allowed, false);
+  // One F left in L6: each aggregate alone covers 15+, but f + l6 - either is her salary.
+  const m = mk();
+  m.db.exec("UPDATE hr_comp_roster SET job_band = 'L5' WHERE job_band = 'L6' AND gender = 'F' AND emp_id <> (SELECT MIN(emp_id) FROM hr_comp_roster WHERE job_band = 'L6' AND gender = 'F')");
+  for (const q of [
+    "SELECT termination_type, COUNT(*) AS n, SUM(CASE WHEN gender = 'F' THEN col_04 END) AS f FROM hr_comp_roster GROUP BY termination_type",
+    "SELECT termination_type, COUNT(*) AS n, SUM(CASE WHEN job_band = 'L6' THEN col_04 END) AS l6 FROM hr_comp_roster GROUP BY termination_type",
+  ]) assert.equal(checkSmallCellFloor(q, m.exec(q), 15, cats, m.run).allowed, true, q);
+  const pair = "SELECT termination_type, COUNT(*) AS n, SUM(CASE WHEN gender = 'F' THEN col_04 END) AS f, SUM(CASE WHEN job_band = 'L6' THEN col_04 END) AS l6, SUM(CASE WHEN gender = 'F' OR job_band = 'L6' THEN col_04 END) AS either FROM hr_comp_roster GROUP BY termination_type";
+  assert.equal(checkSmallCellFloor(pair, m.exec(pair), 15, cats, m.run).allowed, false, 'cross-aggregate differencing');
+  // Vetted recipes run the probes too: one non-null F salary in L4 makes the pay-gap recipe show it.
+  const v = mk();
+  for (const r of SQL_RECIPES) assert.equal(checkSmallCellFloor(r.sql, v.exec(r.sql), 15, cats, v.run).allowed, true, r.id);
+  v.db.exec("UPDATE hr_comp_roster SET col_04 = NULL WHERE gender = 'F' AND job_band = 'L4' AND emp_id <> (SELECT MIN(emp_id) FROM hr_comp_roster WHERE gender = 'F' AND job_band = 'L4')");
+  const gap = SQL_RECIPES.find((r) => r.id === 'PAY_GAP_BY_BAND');
+  assert.equal(checkSmallCellFloor(gap.sql, v.exec(gap.sql), 15, cats, v.run).allowed, false, 'NULL-thinned vetted recipe');
+});

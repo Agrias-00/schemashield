@@ -117,7 +117,7 @@ export function validateReadOnlySql(sql: string, allowedTables: Set<string>): Sq
   const ctes = new Set(
     [...trimmed.matchAll(/\b(?:WITH|,)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(/gi)].map((m) => m[1].toLowerCase()),
   );
-  const refs = [...trimmed.matchAll(/\b(?:FROM|JOIN)\s+([a-zA-Z_][a-zA-Z0-9_]*)/gi)].map((m) => m[1]);
+  const refs = [...trimmed.matchAll(/\b(?:FROM|JOIN)\s+["`[]?([a-zA-Z_][a-zA-Z0-9_]*)/gi)].map((m) => m[1]);
   for (const r of refs) {
     if (!allowedTables.has(r) && !ctes.has(r.toLowerCase())) {
       return { allowed: false, reason: `Unknown or unauthorized table reference: ${r}` };
@@ -352,43 +352,34 @@ export function categoricalColumns(dataset: Pick<ParsedDataset, 'columns' | 'row
 }
 
 /**
- * Probe queries (with HAVING, then without it as a wider fallback) that count per group the rows whose value reaches
- * a SUM/AVG/TOTAL (c: non-null and, for a CASE, on a value branch) and all non-null rows of that column (t).
- * blankArg and rawArg are the same aggregate argument with and without literals.
+ * Probe queries for one SELECT: per group and per value of every categorical column its CASE conditions test (a
+ * cell), the non-null count of each per-person column it sums or averages. Any sum or difference of its conditional
+ * aggregates is a sum over such cells, so each cell must hold 0 or at least k values. Only groups its HAVING keeps
+ * are probed; when HAVING names an alias the probe cannot resolve, the fallback probes every group.
  */
-function countProbes(blankArg: string, rawArg: string, s: SelectClause, prefix: string): string[] {
-  const blank = blankArg.trim();
-  const lead = blankArg.indexOf(blank);
-  const raw = rawArg.slice(lead, lead + blank.length);
-  let c: string;
-  let col: string;
-  if (IDENT_RX.test(blank)) {
-    col = raw;
-    c = `(${raw} IS NOT NULL)`;
-  } else {
-    col = caseParts(blank)!.values.find((v) => !LITERAL_RX.test(v))!;
-    let out = '';
-    let at = 0;
-    for (const m of blank.matchAll(/\b(THEN|ELSE)\b([\s\S]*?)(?=\bWHEN\b|\bELSE\b|\bEND\b)/gi)) {
-      const valueAt = m.index! + m[1].length;
-      out += raw.slice(at, valueAt) + (LITERAL_RX.test(m[2].trim()) ? ' 0 ' : ` (${col} IS NOT NULL) `);
-      at = valueAt + m[2].length;
-    }
-    c = out + raw.slice(at);
-    if (!/\bELSE\b/i.test(blank)) c = c.replace(/\bEND\s*$/i, 'ELSE 0 END');
-  }
-  // GROUP BY 1 points at the first item of the original SELECT, not of the probe.
+function cellProbes(s: SelectClause, prefix: string, cols: string[], conds: string[]): string[] {
+  const groups = splitRaw(s.groupBy!, s.raw.groupBy!);
   const items = splitRaw(s.items, s.raw.items).map((i) => i.replace(ALIAS_RX, ''));
-  const groupBy = splitRaw(s.groupBy!, s.raw.groupBy!).map((g) => (/^\d+$/.test(g) ? items[Number(g) - 1] ?? g : g)).join(', ');
-  const base = `${prefix}SELECT SUM(${c.trim()}) AS c, SUM(${col} IS NOT NULL) AS t FROM ${s.raw.from}${s.raw.where ? ` WHERE ${s.raw.where}` : ''} GROUP BY ${groupBy}`;
-  return s.raw.having ? [`${base} HAVING ${s.raw.having}`, base] : [base];
+  const keys = groups.map((g) => (/^\d+$/.test(g) ? items[Number(g) - 1] ?? g : g));
+  const where = s.raw.where ? ` WHERE ${s.raw.where}` : '';
+  const rowsWithKeys = `(SELECT *, ${keys.map((k, i) => `${k} AS __g${i}`).join(', ')} FROM ${s.raw.from}${where}) o`;
+  const counts = cols.map((c, i) => `COUNT(o.${c}) AS c${i}`).join(', ');
+  const cellBy = [...keys.map((_, i) => `o.__g${i}`), ...conds.map((c) => `o.${c}`)].join(', ');
+  const all = `${prefix}SELECT ${counts} FROM ${rowsWithKeys} GROUP BY ${cellBy}`;
+  if (!s.raw.having) return [all];
+  const kept = `SELECT ${s.raw.items}, ${keys.map((k, i) => `${k} AS __k${i}`).join(', ')} FROM ${s.raw.from}${where} GROUP BY ${s.raw.groupBy} HAVING ${s.raw.having}`;
+  const match = keys.map((_, i) => `h.__k${i} IS o.__g${i}`).join(' AND ');
+  return [`${prefix}SELECT ${counts} FROM ${rowsWithKeys} WHERE EXISTS (SELECT 1 FROM (${kept}) h WHERE ${match}) GROUP BY ${cellBy}`, all];
 }
 
 // probes collects one counting query per conditional aggregate on an ungrouped categorical column; without it such
 // a query is refused, with it the caller must run each probe and check its counts (checkSmallCellFloor does).
 export function checkAggregateOnly(sql: string, safeCols: Set<string> = new Set(), probes?: string[][]): SqlValidationResult {
   // Blank string literals but keep their length, so clause offsets also cut the original SQL.
-  const code = sql.replace(/'(?:[^']|'')*'/g, (m) => `'${' '.repeat(m.length - 2)}'`);
+  // Quoted identifiers ("hr_comp_roster", `col`, [col]) are read as bare names, also length-preserving.
+  const code = sql
+    .replace(/'(?:[^']|'')*'/g, (m) => `'${' '.repeat(m.length - 2)}'`)
+    .replace(/"([^"]*)"|`([^`]*)`|\[([^\]]*)\]/g, (_m, a, b, c) => ` ${a ?? b ?? c} `);
   if (/\bGROUP_CONCAT\s*\(/i.test(code)) return { allowed: false, reason: 'GROUP_CONCAT is not allowed in generated SQL' };
   const ctes = new Set([...code.matchAll(/\b(?:WITH|,)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(/gi)].map((m) => m[1].toLowerCase()));
   // A CTE that keeps one row per person (WITH q AS (SELECT ... FROM hr_comp_roster)) is raw too.
@@ -411,7 +402,14 @@ export function checkAggregateOnly(sql: string, safeCols: Set<string> = new Set(
     if (s.groupBy === null && s.cte) {
       for (const item of splitTop(s.items)) {
         const expr = item.replace(ALIAS_RX, '');
-        if (/^\s*\w+\s*\([\s\S]*\)\s*OVER\s*\(/i.test(expr)) continue; // a rank or bucket (NTILE), aggregated later
+        // An alias that reuses a categorical name (col_04 AS gender) would be read as that column later.
+        const alias = item.slice(expr.length).replace(/^\s*(?:AS\s+)?/i, '').trim().toLowerCase();
+        if (alias && safeCols.has(alias) && expr.trim().split('.').pop()!.toLowerCase() !== alias) {
+          return { allowed: false, reason: `A row-level CTE may not name another expression ${alias}` };
+        }
+        // A rank or bucket (NTILE) is aggregated later; FIRST_VALUE, LAG and the like copy one person's value.
+        if (/^\s*(?:NTILE|ROW_NUMBER|RANK|DENSE_RANK|PERCENT_RANK|CUME_DIST)\s*\([\s\S]*\)\s*OVER\s*\(/i.test(expr)) continue;
+        if (/\bOVER\b/i.test(expr)) return { allowed: false, reason: 'Only rank and bucket window functions are allowed on per-person rows' };
         const issue = valueIssue(expr, safeCols, null, false);
         if (issue) return { allowed: false, reason: `A row-level CTE item with ${issue} can single out one person` };
       }
@@ -431,6 +429,8 @@ export function checkAggregateOnly(sql: string, safeCols: Set<string> = new Set(
     // narrows it to one person even when the group itself passes the floor.
     const grouped = splitTop(s.groupBy).map((g) => g.split('.').pop()!.trim().toLowerCase());
     const groupedSet = new Set(grouped);
+    const probeCols: string[] = [];
+    const probeConds: string[] = [];
     for (const m of s.items.matchAll(/\b(COUNT|SUM|AVG|TOTAL|FILTER)\s*\(/gi)) {
       const fn = m[1].toUpperCase();
       const open = m.index! + m[0].length - 1;
@@ -449,8 +449,12 @@ export function checkAggregateOnly(sql: string, safeCols: Set<string> = new Set(
       if (fn === 'COUNT' || !identifiers(arg).some((n) => !safeCols.has(n))) continue;
       // SUM(DISTINCT col_04) over 14 zeros and one salary is that salary.
       if (distinct) return { allowed: false, reason: `${fn}(DISTINCT ...) of a per-person column can single out one person` };
-      probes?.push(countProbes(arg, s.raw.items.slice(open + 1 + (args.length - arg.length), open + 1 + args.length), s, prefix));
+      const parts = caseParts(arg);
+      const col = parts ? parts.values.find((v) => !LITERAL_RX.test(v))! : arg.trim();
+      if (!probeCols.includes(col.split('.').pop()!.toLowerCase())) probeCols.push(col.split('.').pop()!.toLowerCase());
+      for (const c of parts?.conds.flatMap(identifiers) ?? []) if (!groupedSet.has(c) && !probeConds.includes(c)) probeConds.push(c);
     }
+    if (probes && probeCols.length) probes.push(cellProbes(s, prefix, probeCols, probeConds));
     const items = splitTop(s.items.replace(/^\s*(DISTINCT|ALL)\b/i, ''));
     for (const [i, item] of items.entries()) {
       if (grouped.includes(String(i + 1))) continue;
@@ -482,7 +486,8 @@ export function checkSmallCellFloor(
   safeCols: Set<string> = new Set(),
   runProbe?: (sql: string) => unknown[][],
 ): SqlValidationResult {
-  if (!VETTED_SQL.has(normSql(sql))) {
+  const vetted = VETTED_SQL.has(normSql(sql));
+  if (!vetted) {
     // Blank string literals first so keywords hidden inside quotes do not satisfy the checks.
     const code = sql.replace(/'(?:[^']|'')*'/g, "''");
     if (!/\bGROUP\s+BY\b/i.test(code)) return { allowed: false, reason: 'Generated SQL must aggregate with GROUP BY' };
@@ -501,9 +506,12 @@ export function checkSmallCellFloor(
     if (!positional && !result.columns.some((c) => c.toLowerCase() !== 'n' && shown.has(c.toLowerCase()))) {
       return { allowed: false, reason: 'Result must show the column it groups by' };
     }
-    const probes: string[][] = [];
-    const aggOnly = checkAggregateOnly(sql, safeCols, runProbe ? probes : undefined);
-    if (!aggOnly.allowed) return aggOnly;
+  }
+  // Vetted recipes skip the text checks but not the probes: a CSV with one non-null salary in a group still leaks.
+  const probes: string[][] = [];
+  const aggOnly = checkAggregateOnly(sql, safeCols, runProbe ? probes : undefined);
+  if (!vetted && !aggOnly.allowed) return aggOnly;
+  {
     // Each conditional aggregate must keep 0 rows, all rows, or at least k rows on each side of its condition in
     // every group; otherwise its value, or the group total minus it, describes fewer than k people.
     for (const alternatives of probes) {
@@ -518,9 +526,8 @@ export function checkSmallCellFloor(
         }
       }
       if (!rows) return { allowed: false, reason: `Row-count probe failed: ${failure}` };
-      // c rows reach the aggregate out of t non-null values: c must be 0, or at least k with t - c either 0 or at least k.
-      for (const [c, t] of rows.map((r) => r.map((v) => Number(v ?? 0)))) {
-        if (c !== 0 && (c < k || (c !== t && t - c < k))) {
+      for (const cell of rows.map((r) => r.map((v) => Number(v ?? 0)))) {
+        if (cell.some((c) => c !== 0 && c < k)) {
           return { allowed: false, reason: `A conditional aggregate covers fewer than ${k} employees in some group` };
         }
       }
