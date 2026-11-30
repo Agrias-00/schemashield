@@ -229,6 +229,8 @@ test('aggregate gate refuses bare columns, single-value aggregates and row-level
     'SELECT dept_cd, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd UNION SELECT full_name, 99 FROM hr_comp_roster',
     'WITH q AS (SELECT full_name, dept_cd FROM hr_comp_roster) SELECT dept_cd, full_name, COUNT(*) AS n FROM q GROUP BY dept_cd',
     'WITH q AS (SELECT full_name, COUNT(*) OVER () AS n FROM hr_comp_roster) SELECT * FROM q',
+    'SELECT dept_cd, COUNT(*) AS n, AVG(CASE WHEN emp_id = 1 THEN col_04 END) AS one FROM hr_comp_roster GROUP BY dept_cd',
+    "SELECT dept_cd, COUNT(*) AS n, SUM(CASE WHEN full_name = 'Kim Seo-yeon' THEN col_04 ELSE 0 END) AS one FROM hr_comp_roster GROUP BY dept_cd",
   ];
   for (const sql of leaks) assert.equal(checkAggregateOnly(sql).allowed, false, sql);
   const fine = [
@@ -246,5 +248,6 @@ test('canary catches a 5-digit salary written with $ and a thousands separator',
   const index = buildLocalCellIndex(rows, ['full_name', 'col_04']);
   assert.equal(checkOutboundPayload('Who earns 95000 in ENG_CORE?', index).ok, false);
   assert.equal(checkOutboundPayload('Who earns $95,000?', index).ok, false);
+  assert.equal(checkOutboundPayload('Who earns $95,000.00 a year?', index).ok, false);
   assert.equal(checkOutboundPayload('Average pay by level since 2024?', index).ok, true);
 });

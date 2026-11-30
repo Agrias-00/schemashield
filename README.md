@@ -43,7 +43,7 @@ For Chrome Desktop on-device inference (`v139+`):
 ## Tests & Verification
 
 ```bash
-npm test          # 10/10 deterministic unit tests (tests/core.test.mjs)
+npm test          # 12/12 deterministic unit tests (tests/core.test.mjs)
 npm run build     # TypeScript check + Vite production bundle
 npm run licenses  # Runtime dependency license audit
 ```

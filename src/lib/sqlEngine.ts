@@ -37,7 +37,7 @@ export const SQL_RECIPES: SqlRecipe[] = [
   SELECT dept_cd, job_band, gender, COUNT(*) AS n, ROUND(AVG(col_04), 2) AS avg_salary,
          ROUND(100.0 * SUM(CASE WHEN termination_type = 'VOLUNTARY' THEN 1 ELSE 0 END) / COUNT(*), 2) AS vol_attrition_pct
   FROM hr_comp_roster
-  WHERE dept_cd IN ('ENG_CORE', 'SALES_EMEA', 'PRODUCT_OPS', 'DATA_LAB', 'SUPPORT_APAC')
+  WHERE dept_cd IN ('ENG_CORE', 'SALES_EMEA')
     AND job_band IN ('L4', 'L5')
   GROUP BY dept_cd, job_band, gender
 )
@@ -283,6 +283,15 @@ export function checkAggregateOnly(code: string): SqlValidationResult {
         return { allowed: false, reason: `${m[1].toUpperCase()} of one column returns one person's value` };
       }
     }
+    // A condition on a per-person column inside an aggregate (AVG(CASE WHEN emp_id = 1 THEN col_04 END))
+    // narrows it to one person even when the group itself passes the floor.
+    for (const m of s.items.matchAll(/\b(COUNT|SUM|AVG|TOTAL)\s*\(/gi)) {
+      const args = groupBody(s.items, m.index! + m[0].length - 1);
+      const col = args?.replace(/'(?:[^']|'')*'/g, "''").match(PERSON_COL_RX);
+      if (col && !/^\s*DISTINCT\s+[\w.]+\s*$/i.test(args!)) {
+        return { allowed: false, reason: `${m[1].toUpperCase()} over ${col[0]} can single out one person` };
+      }
+    }
     const grouped = splitTop(s.groupBy).map((g) => g.split('.').pop()!.trim().toLowerCase());
     const items = splitTop(s.items.replace(/^\s*(DISTINCT|ALL)\b/i, ''));
     for (const [i, item] of items.entries()) {
@@ -301,6 +310,9 @@ export function checkAggregateOnly(code: string): SqlValidationResult {
   }
   return { allowed: true };
 }
+
+// Per-person columns: identifiers and direct personal data (names, contact, national IDs).
+const PERSON_COL_RX = /\b(?:\w*_id|id|\w*(?:mail|ssn|phone|mobile|full_name|first_name|last_name|address|passport|iban)\w*)\b/i;
 
 const normSql = (s: string) => s.replace(/\s+/g, ' ').trim().replace(/;+$/, '');
 const VETTED_SQL = new Set(SQL_RECIPES.map((r) => normSql(r.sql)));

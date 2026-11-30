@@ -262,8 +262,8 @@ export function checkOutboundPayload(text: string, cellIndex: LocalCellIndex): C
 
   for (let i = 0; i < words.length; i++) {
     const w = words[i];
-    // "$95,000" is checked as 95000.
-    const num = w.replace(/^\$/, '').replace(/,(?=\d{3}(\D|$))/g, '');
+    // "$95,000" and "$95,000.00" are checked as 95000.
+    const num = w.replace(/^\$/, '').replace(/,(?=\d{3}(\D|$))/g, '').replace(/\.0+$/, '');
     const key = LONG_NUMBER_RX.test(num) ? num : w;
     if ((key.length >= 6 || LONG_NUMBER_RX.test(key)) && cellIndex.hashes.has(sha256HexSync(key.toLowerCase()))) {
       leaks.push(w);
