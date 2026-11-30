@@ -237,6 +237,9 @@ test('aggregate gate refuses bare columns, single-value aggregates and row-level
     'SELECT dept_cd, COUNT(*) AS n, AVG(col_04) FILTER (WHERE emp_id = 1) AS one FROM hr_comp_roster GROUP BY dept_cd',
     'WITH q AS (SELECT dept_cd, CASE WHEN emp_id = 1 THEN col_04 END AS v FROM hr_comp_roster) SELECT dept_cd, COUNT(*) AS n, AVG(v) AS one FROM q GROUP BY dept_cd',
     'SELECT dept_cd, COUNT(*) AS n, AVG(CASE WHEN col_04 > 400000 THEN col_04 END) AS top FROM hr_comp_roster GROUP BY dept_cd',
+    'SELECT gender, COUNT(*) AS n, SUM(col_04 * (1 / (ABS(emp_id - 1) + 1))) AS pay FROM hr_comp_roster GROUP BY gender',
+    "SELECT gender, COUNT(*) AS n, AVG(CASE WHEN gender = 'F' AND job_band = 'L6' THEN col_04 END) AS pay FROM hr_comp_roster GROUP BY gender",
+    'WITH q AS (SELECT gender, col_04 * (1 / (ABS(emp_id - 1) + 1)) AS v FROM hr_comp_roster) SELECT gender, COUNT(*) AS n, SUM(v) AS pay FROM q GROUP BY gender',
   ];
   const safe = new Set(['dept_cd', 'job_band', 'gender', 'termination_type']);
   for (const sql of leaks) assert.equal(checkAggregateOnly(sql, safe).allowed, false, sql);
@@ -245,6 +248,7 @@ test('aggregate gate refuses bare columns, single-value aggregates and row-level
     "SELECT job_band AS band, gender, COUNT(*) AS n, ROUND(AVG(CASE WHEN gender = 'F' THEN col_04 END), 0) AS f_avg FROM hr_comp_roster GROUP BY job_band, gender",
     'SELECT job_band, COUNT(*) AS n FROM hr_comp_roster GROUP BY 1',
     'SELECT dept_cd, COUNT(*) AS n, COUNT(emp_id) AS identified_n FROM hr_comp_roster GROUP BY dept_cd',
+    "WITH q AS (SELECT job_band, CASE WHEN gender = 'F' THEN 1 ELSE 0 END AS f FROM hr_comp_roster) SELECT job_band, COUNT(*) AS n, SUM(f) AS f_n FROM q GROUP BY job_band",
   ];
   for (const sql of fine) assert.equal(checkAggregateOnly(sql, safe).allowed, true, sql);
   // Every vetted recipe would also pass if a model wrote it.
@@ -268,4 +272,25 @@ test('canary catches a 5-digit salary written with $ and a thousands separator',
   const csvIndex = buildLocalCellIndex([{ full_name: 'Park Ji-woo', col_04: ' 88000.00 ' }], ['full_name', 'col_04']);
   assert.equal(checkOutboundPayload('Who earns 88000.00?', csvIndex).ok, false, 'a cell kept as text matches as written');
   assert.equal(checkOutboundPayload('Average pay by level since 2024?', index).ok, true);
+});
+
+test('conditional aggregate on an ungrouped categorical column passes only when a row-count probe proves every side covers the floor', () => {
+  const { rows, dataset } = generateSyntheticHrDataset(10000);
+  const db = new DatabaseSync(':memory:');
+  db.exec('CREATE TABLE hr_comp_roster (emp_id INTEGER, dept_cd TEXT, col_04 INTEGER, job_band TEXT, gender TEXT, tenure_mo INTEGER, termination_type TEXT, contact_mail TEXT, nat_id_token TEXT, full_name TEXT)');
+  const ins = db.prepare('INSERT INTO hr_comp_roster VALUES (?,?,?,?,?,?,?,?,?,?)');
+  for (const r of rows) ins.run(r.emp_id, r.dept_cd, r.col_04, r.job_band, r.gender, r.tenure_mo, r.termination_type, r.contact_mail, r.nat_id_token, r.full_name);
+  const run = (q) => db.prepare(q).all().map((o) => Object.values(o));
+  const exec = (q) => { const out = run(q); return { columns: Object.keys(db.prepare(q).all()[0] ?? {}), rows: out }; };
+  const cats = categoricalColumns(dataset);
+  // The side-by-side pay gap the model prompt asks for: gender is tested but not grouped.
+  const sideBySide = "SELECT job_band, COUNT(*) AS n, AVG(CASE WHEN gender = 'F' THEN col_04 END) AS female_avg, AVG(CASE WHEN gender = 'M' THEN col_04 END) AS male_avg FROM hr_comp_roster WHERE dept_cd IN ('ENG_CORE') GROUP BY job_band HAVING COUNT(*) >= 15";
+  assert.equal(checkSmallCellFloor(sideBySide, exec(sideBySide), 15, cats, run).allowed, true, checkSmallCellFloor(sideBySide, exec(sideBySide), 15, cats, run).reason);
+  assert.equal(checkSmallCellFloor(sideBySide, exec(sideBySide), 15, cats).allowed, false, 'no probe runner, no pass');
+  // Make one F in band L6 the only L6 of her gender: every group still has n >= 15, the probe must refuse.
+  db.exec("UPDATE hr_comp_roster SET job_band = 'L5' WHERE job_band = 'L6' AND gender = 'F' AND emp_id <> (SELECT MIN(emp_id) FROM hr_comp_roster WHERE job_band = 'L6' AND gender = 'F')");
+  const intersect = "SELECT gender, COUNT(*) AS n, AVG(CASE WHEN job_band = 'L6' THEN col_04 END) AS pay FROM hr_comp_roster GROUP BY gender";
+  const res = exec(intersect);
+  assert.ok(res.rows.every((r) => r[1] >= 15));
+  assert.equal(checkSmallCellFloor(intersect, res, 15, cats, run).allowed, false);
 });
