@@ -865,7 +865,7 @@ export default function App() {
                 </div>
                 <div>
                   <label htmlFor="recaptcha-key" className="mb-1 block font-medium text-[#0F1B2D]">
-                    reCAPTCHA v3 site key (optional)
+                    reCAPTCHA Enterprise site key (optional)
                   </label>
                   <input
                     id="recaptcha-key"

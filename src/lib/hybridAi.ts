@@ -1,7 +1,7 @@
 // Firebase AI Logic Hybrid Inference client (Web SDK v13.4.0 + Chrome Desktop v139+ Prompt API + App Check).
 
 import { deleteApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
-import { CustomProvider, initializeAppCheck, ReCaptchaV3Provider, type AppCheck } from 'firebase/app-check';
+import { CustomProvider, initializeAppCheck, ReCaptchaEnterpriseProvider, type AppCheck } from 'firebase/app-check';
 import {
   getAI,
   getGenerativeModel,
@@ -104,7 +104,8 @@ async function ensureFirebaseAi(cfg: FirebaseRuntimeConfig) {
     });
     if (cfg.reCaptchaSiteKey) {
       cachedAppCheck = initializeAppCheck(cachedApp, {
-        provider: new ReCaptchaV3Provider(cfg.reCaptchaSiteKey),
+        // App Check no longer onboards reCAPTCHA v3; the site key is a reCAPTCHA Enterprise (Fraud Defense) key.
+        provider: new ReCaptchaEnterpriseProvider(cfg.reCaptchaSiteKey),
         isTokenAutoRefreshEnabled: true,
       });
     } else if (cfg.appCheckDebugToken) {

@@ -34,7 +34,7 @@ npm run dev
 
 You can also click **Connect Firebase** directly in the top bar to paste your Firebase Web Config and App Check key/token at runtime (stored in `sessionStorage` only; never persisted to disk).
 
-> **Production Hosting Note**: Never deploy `VITE_APPCHECK_DEBUG_TOKEN` to public Firebase Hosting. Clear `VITE_APPCHECK_DEBUG_TOKEN` and configure `VITE_APPCHECK_RECAPTCHA_KEY` (reCAPTCHA v3 site key) in `.env.local` before running `npm run build && firebase deploy --only hosting`.
+> **Production Hosting Note**: Never deploy `VITE_APPCHECK_DEBUG_TOKEN` to public Firebase Hosting. Clear `VITE_APPCHECK_DEBUG_TOKEN` and configure `VITE_APPCHECK_RECAPTCHA_KEY` (reCAPTCHA Enterprise site key registered in App Check) in `.env.local` before running `npm run build && firebase deploy --only hosting`.
 
 For Chrome Desktop on-device inference (`v139+`):
 1. Open `chrome://flags/#prompt-api-for-gemini-nano-multimodal-input`, set it to **Enabled**, and relaunch Chrome.
