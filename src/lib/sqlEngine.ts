@@ -261,7 +261,40 @@ function selectClauses(code: string): SelectClause[] {
 // Every SELECT that reads the raw table must therefore aggregate, and each of its items must be a grouped
 // column, a literal or a COUNT/SUM/AVG/TOTAL; MIN/MAX of one column, windows over raw rows, GROUP_CONCAT and
 // compound queries are refused because each can return one person's value.
-export function checkAggregateOnly(code: string): SqlValidationResult {
+// A condition (CASE, IIF, FILTER, a comparison) lets an aggregate or a row-level CTE narrow its rows. Inside one,
+// every identifier outside a plain THEN/ELSE value must be a categorical column (every value shared by at least
+// SMALL_CELL_FLOOR rows), or the condition can pick out one person (CASE WHEN emp_id = 1, col_04 > 400000).
+const CONDITION_RX = /\b(?:CASE|IIF|NULLIF|FILTER|LIKE|GLOB|BETWEEN|IN|IS)\b|\b(?:MIN|MAX)\s*\(|[<>=!]/i;
+
+function unsafeConditionColumn(expr: string, safeCols: Set<string>): string | null {
+  if (!CONDITION_RX.test(expr)) return null;
+  // A THEN/ELSE branch that is a plain value (THEN col_04) is what gets aggregated, not a filter.
+  const kept = expr.replace(/\b(?:THEN|ELSE)\b[\s\S]*?(?=\bWHEN\b|\bELSE\b|\bEND\b|$)/gi, (seg) =>
+    CONDITION_RX.test(seg.replace(/^\s*\w+/, '')) ? seg : ' ',
+  );
+  for (const id of kept.matchAll(/[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?/g)) {
+    const name = id[0].split('.').pop()!.toLowerCase();
+    if (!SQL_WORDS.has(name) && !/^(?:filter|where|glob)$/.test(name) && !safeCols.has(name)) return name;
+  }
+  return null;
+}
+
+/** Columns whose values are few (at most 50) and each shared by at least k rows: safe to filter or group on. */
+export function categoricalColumns(dataset: Pick<ParsedDataset, 'columns' | 'rows'>, k = SMALL_CELL_FLOOR): Set<string> {
+  const out = new Set<string>();
+  for (const col of dataset.columns) {
+    const counts = new Map<string, number>();
+    for (const r of dataset.rows) {
+      const v = String(r[col] ?? '');
+      counts.set(v, (counts.get(v) ?? 0) + 1);
+      if (counts.size > 50) break;
+    }
+    if (counts.size <= 50 && [...counts.values()].every((n) => n >= k)) out.add(col.toLowerCase());
+  }
+  return out;
+}
+
+export function checkAggregateOnly(code: string, safeCols: Set<string> = new Set()): SqlValidationResult {
   if (/\bGROUP_CONCAT\s*\(/i.test(code)) return { allowed: false, reason: 'GROUP_CONCAT is not allowed in generated SQL' };
   const ctes = new Set([...code.matchAll(/\b(?:WITH|,)\s*([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(/gi)].map((m) => m[1].toLowerCase()));
   // A CTE that keeps one row per person (WITH q AS (SELECT ... FROM hr_comp_roster)) is raw too.
@@ -271,6 +304,10 @@ export function checkAggregateOnly(code: string): SqlValidationResult {
     const refs = s.from ? [...flatten(s.from).matchAll(/(?:^\s*|\bJOIN\s+|,\s*)([A-Za-z_]\w*)/gi)].map((m) => m[1].toLowerCase()) : [];
     if (!refs.some((r) => !ctes.has(r) || rowLevelCtes.has(r))) continue; // reads only aggregated CTEs or subqueries, checked on their own
     if (s.groupBy === null && s.cte) {
+      for (const item of splitTop(s.items)) {
+        const col = unsafeConditionColumn(item.replace(/'(?:[^']|'')*'/g, "''"), safeCols);
+        if (col) return { allowed: false, reason: `A row-level condition on ${col} can single out one person` };
+      }
       rowLevelCtes.add(s.cte); // rows may feed a later aggregate, which is checked when it reads this CTE
       continue;
     }
@@ -285,12 +322,10 @@ export function checkAggregateOnly(code: string): SqlValidationResult {
     }
     // A condition on a per-person column inside an aggregate (AVG(CASE WHEN emp_id = 1 THEN col_04 END))
     // narrows it to one person even when the group itself passes the floor.
-    for (const m of s.items.matchAll(/\b(COUNT|SUM|AVG|TOTAL)\s*\(/gi)) {
+    for (const m of s.items.matchAll(/\b(COUNT|SUM|AVG|TOTAL|FILTER)\s*\(/gi)) {
       const args = groupBody(s.items, m.index! + m[0].length - 1);
-      const col = args?.replace(/'(?:[^']|'')*'/g, "''").match(PERSON_COL_RX);
-      if (col && !/^\s*DISTINCT\s+[\w.]+\s*$/i.test(args!)) {
-        return { allowed: false, reason: `${m[1].toUpperCase()} over ${col[0]} can single out one person` };
-      }
+      const col = args === null ? null : unsafeConditionColumn(args.replace(/'(?:[^']|'')*'/g, "''"), safeCols);
+      if (col) return { allowed: false, reason: `A condition on ${col} inside ${m[1].toUpperCase()} can single out one person` };
     }
     const grouped = splitTop(s.groupBy).map((g) => g.split('.').pop()!.trim().toLowerCase());
     const items = splitTop(s.items.replace(/^\s*(DISTINCT|ALL)\b/i, ''));
@@ -311,9 +346,6 @@ export function checkAggregateOnly(code: string): SqlValidationResult {
   return { allowed: true };
 }
 
-// Per-person columns: identifiers and direct personal data (names, contact, national IDs).
-const PERSON_COL_RX = /\b(?:\w*_id|id|\w*(?:mail|ssn|phone|mobile|full_name|first_name|last_name|address|passport|iban)\w*)\b/i;
-
 const normSql = (s: string) => s.replace(/\s+/g, ' ').trim().replace(/;+$/, '');
 const VETTED_SQL = new Set(SQL_RECIPES.map((r) => normSql(r.sql)));
 
@@ -324,6 +356,7 @@ export function checkSmallCellFloor(
   sql: string,
   result: Pick<SqlExecutionResult, 'columns' | 'rows'>,
   k = SMALL_CELL_FLOOR,
+  safeCols: Set<string> = new Set(),
 ): SqlValidationResult {
   if (!VETTED_SQL.has(normSql(sql))) {
     // Blank string literals first so keywords hidden inside quotes do not satisfy the checks.
@@ -344,7 +377,7 @@ export function checkSmallCellFloor(
     if (!positional && !result.columns.some((c) => c.toLowerCase() !== 'n' && shown.has(c.toLowerCase()))) {
       return { allowed: false, reason: 'Result must show the column it groups by' };
     }
-    const aggOnly = checkAggregateOnly(code);
+    const aggOnly = checkAggregateOnly(code, safeCols);
     if (!aggOnly.allowed) return aggOnly;
   }
   const nIdx = result.columns.findIndex((c) => c.toLowerCase() === 'n');
@@ -357,6 +390,7 @@ export function checkSmallCellFloor(
 export class LocalSqlRunner {
   private db: any = null;
   private tableName = 'hr_comp_roster';
+  private safeCols = new Set<string>();
 
   async loadDataset(dataset: ParsedDataset): Promise<void> {
     const SQL = await initSqlJs({
@@ -391,6 +425,7 @@ export class LocalSqlRunner {
       stmt.free();
     }
     this.db = db;
+    this.safeCols = categoricalColumns(dataset);
   }
 
   executeReadOnly(sql: string): SqlExecutionResult {
@@ -407,7 +442,7 @@ export class LocalSqlRunner {
     const out: SqlExecutionResult = res.length
       ? { columns: res[0].columns, rows: res[0].values, elapsedMs }
       : { columns: [], rows: [], elapsedMs };
-    const floor = checkSmallCellFloor(sql, out);
+    const floor = checkSmallCellFloor(sql, out, SMALL_CELL_FLOOR, this.safeCols);
     if (!floor.allowed) {
       throw new SmallCellError(floor.reason ?? 'Small-cell guard blocked the result');
     }

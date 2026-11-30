@@ -9,7 +9,7 @@ import {
   inferDeterministicColumnMeta,
   sha256HexSync,
 } from '../src/lib/privacy.ts';
-import { SQL_RECIPES, validateReadOnlySql, checkSmallCellFloor, checkQuestionCoverage, checkAggregateOnly } from '../src/lib/sqlEngine.ts';
+import { SQL_RECIPES, validateReadOnlySql, checkSmallCellFloor, checkQuestionCoverage, checkAggregateOnly, categoricalColumns } from '../src/lib/sqlEngine.ts';
 import { formatBriefJson, formatBriefMarkdown } from '../src/lib/briefExport.ts';
 import { deriveChartSpec } from '../src/lib/chartData.ts';
 
@@ -231,16 +231,32 @@ test('aggregate gate refuses bare columns, single-value aggregates and row-level
     'WITH q AS (SELECT full_name, COUNT(*) OVER () AS n FROM hr_comp_roster) SELECT * FROM q',
     'SELECT dept_cd, COUNT(*) AS n, AVG(CASE WHEN emp_id = 1 THEN col_04 END) AS one FROM hr_comp_roster GROUP BY dept_cd',
     "SELECT dept_cd, COUNT(*) AS n, SUM(CASE WHEN full_name = 'Kim Seo-yeon' THEN col_04 ELSE 0 END) AS one FROM hr_comp_roster GROUP BY dept_cd",
+    "SELECT dept_cd, COUNT(*) AS n, AVG(CASE WHEN nat_id_token = 'ID-123456-7890' THEN col_04 END) AS one FROM hr_comp_roster GROUP BY dept_cd",
+    'WITH q AS (SELECT dept_cd, emp_id AS x, col_04 FROM hr_comp_roster) SELECT dept_cd, COUNT(*) AS n, AVG(CASE WHEN x = 1 THEN col_04 END) AS pay FROM q GROUP BY dept_cd',
+    'SELECT dept_cd, COUNT(*) AS n, SUM((emp_id = 1) * col_04) AS one FROM hr_comp_roster GROUP BY dept_cd',
+    'SELECT dept_cd, COUNT(*) AS n, AVG(col_04) FILTER (WHERE emp_id = 1) AS one FROM hr_comp_roster GROUP BY dept_cd',
+    'WITH q AS (SELECT dept_cd, CASE WHEN emp_id = 1 THEN col_04 END AS v FROM hr_comp_roster) SELECT dept_cd, COUNT(*) AS n, AVG(v) AS one FROM q GROUP BY dept_cd',
+    'SELECT dept_cd, COUNT(*) AS n, AVG(CASE WHEN col_04 > 400000 THEN col_04 END) AS top FROM hr_comp_roster GROUP BY dept_cd',
   ];
-  for (const sql of leaks) assert.equal(checkAggregateOnly(sql).allowed, false, sql);
+  const safe = new Set(['dept_cd', 'job_band', 'gender', 'termination_type']);
+  for (const sql of leaks) assert.equal(checkAggregateOnly(sql, safe).allowed, false, sql);
   const fine = [
     'SELECT dept_cd, COUNT(*) AS n, AVG(col_04) AS avg_salary FROM hr_comp_roster GROUP BY dept_cd HAVING COUNT(*) >= 15',
     "SELECT job_band AS band, gender, COUNT(*) AS n, ROUND(AVG(CASE WHEN gender = 'F' THEN col_04 END), 0) AS f_avg FROM hr_comp_roster GROUP BY job_band, gender",
     'SELECT job_band, COUNT(*) AS n FROM hr_comp_roster GROUP BY 1',
+    'SELECT dept_cd, COUNT(*) AS n, COUNT(emp_id) AS identified_n FROM hr_comp_roster GROUP BY dept_cd',
   ];
-  for (const sql of fine) assert.equal(checkAggregateOnly(sql).allowed, true, sql);
+  for (const sql of fine) assert.equal(checkAggregateOnly(sql, safe).allowed, true, sql);
   // Every vetted recipe would also pass if a model wrote it.
-  for (const r of SQL_RECIPES) assert.equal(checkAggregateOnly(r.sql).allowed, true, `recipe ${r.id}: ${checkAggregateOnly(r.sql).reason}`);
+  for (const r of SQL_RECIPES) assert.equal(checkAggregateOnly(r.sql, safe).allowed, true, `recipe ${r.id}: ${checkAggregateOnly(r.sql, safe).reason}`);
+  // The allow-list comes from the data: only columns whose every value covers the floor.
+  const { dataset: ds } = generateSyntheticHrDataset();
+  const cats = categoricalColumns(ds);
+  for (const c of ['job_band', 'gender', 'termination_type']) assert.ok(cats.has(c), c);
+  // dept_cd holds the planted 3-person RARE_EXEC, so CASE WHEN dept_cd = 'RARE_EXEC' would average 3 people.
+  for (const c of ['dept_cd', 'emp_id', 'nat_id_token', 'full_name', 'col_04']) assert.ok(!cats.has(c), c);
+  assert.equal(checkAggregateOnly("SELECT gender, COUNT(*) AS n, AVG(CASE WHEN dept_cd = 'RARE_EXEC' THEN col_04 END) AS x FROM hr_comp_roster GROUP BY gender", cats).allowed, false);
+  for (const r of SQL_RECIPES) assert.equal(checkAggregateOnly(r.sql, cats).allowed, true, `recipe ${r.id} with data-derived columns`);
 });
 
 test('canary catches a 5-digit salary written with $ and a thousands separator', () => {
@@ -249,5 +265,7 @@ test('canary catches a 5-digit salary written with $ and a thousands separator',
   assert.equal(checkOutboundPayload('Who earns 95000 in ENG_CORE?', index).ok, false);
   assert.equal(checkOutboundPayload('Who earns $95,000?', index).ok, false);
   assert.equal(checkOutboundPayload('Who earns $95,000.00 a year?', index).ok, false);
+  const csvIndex = buildLocalCellIndex([{ full_name: 'Park Ji-woo', col_04: ' 88000.00 ' }], ['full_name', 'col_04']);
+  assert.equal(checkOutboundPayload('Who earns 88000.00?', csvIndex).ok, false, 'a cell kept as text matches as written');
   assert.equal(checkOutboundPayload('Average pay by level since 2024?', index).ok, true);
 });
