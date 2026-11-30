@@ -38,6 +38,10 @@ export type Stage2SqlOutcome = {
   inferenceSource: 'in_cloud' | 'on_device' | 'local_recipe_fallback';
   degradedNote: string | null;
   recipeUsed?: SqlRecipeId;
+  /** Which model produced the answer, shown in the routing strip. */
+  modelUsed: string;
+  /** Every routing attempt in order, including rejected and failed ones. */
+  routeTrail: string[];
 };
 
 const CONFIG_STORAGE_KEY = 'schemasheild_firebase_cfg_v1';
@@ -228,7 +232,7 @@ export async function profileColumnsOnDevice(
       return {
         meta: merged,
         inferenceSource: 'on_device',
-        note: 'Profiled strictly on-device via Firebase AI Logic (InferenceMode.ONLY_ON_DEVICE). Zero raw rows left Chrome.',
+        note: 'Profiled strictly on-device via Firebase AI Logic (InferenceMode.ONLY_ON_DEVICE). Raw rows stayed in Chrome.',
       };
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -247,7 +251,7 @@ export async function profileColumnsOnDevice(
   };
 }
 
-function matchBestRecipe(question: string): SqlRecipeId {
+export function matchBestRecipe(question: string): SqlRecipeId {
   const q = question.toLowerCase();
   if (q.includes('gap') || q.includes('gender') || q.includes('equity') || q.includes('female')) {
     return 'PAY_GAP_BY_BAND';
@@ -264,123 +268,174 @@ function matchBestRecipe(question: string): SqlRecipeId {
   return 'BAND_SEPARATION_BREAKDOWN';
 }
 
+export type SqlGate = (sql: string) => { allowed: boolean; reason?: string };
+
+/**
+ * Stage 2 routing, on-device first:
+ * 1. PREFER_ON_DEVICE: Gemini Nano writes SQL from the schema card (the SDK itself routes to cloud when no
+ *    on-device model exists). The SQL must pass the local gate (read-only, small-cell floor, question coverage).
+ * 2. Gate rejects the answer: escalate the same schema card to cloud Gemini (ONLY_IN_CLOUD), gated the same way.
+ * 3. Cloud unreachable: Nano picks a vetted recipe through an enum constraint (ONLY_ON_DEVICE).
+ * 4. No model at all: keyword-matched vetted recipe.
+ * Every attempt is recorded in routeTrail so the UI and the brief show the whole route, not only the winner.
+ */
 export async function generateSqlHybrid(
   schemaCard: SchemaCard,
   question: string,
   cfg: FirebaseRuntimeConfig | null,
+  gate: SqlGate,
   options: { simulateCloudFailure?: boolean; forceOffline?: boolean } = {},
 ): Promise<Stage2SqlOutcome> {
   const recipeIds: SqlRecipeId[] = SQL_RECIPES.map((r) => r.id);
+  const trail: string[] = [];
+  const keywordRecipe = (note: string): Stage2SqlOutcome => {
+    const picked = SQL_RECIPES.find((r) => r.id === matchBestRecipe(question))!;
+    trail.push(`local: keyword match picked vetted recipe ${picked.id}`);
+    return {
+      sql: picked.sql,
+      chartTitle: picked.title,
+      inferenceSource: 'local_recipe_fallback',
+      recipeUsed: picked.id,
+      modelUsed: 'none (keyword-matched vetted recipe)',
+      degradedNote: note,
+      routeTrail: trail,
+    };
+  };
 
-  if (cfg && !options.forceOffline) {
+  if (!cfg || options.forceOffline) {
+    return keywordRecipe(
+      options.forceOffline
+        ? 'Offline mode: no model called; ran a vetted local aggregate recipe.'
+        : 'Local preview mode (Firebase config not connected): ran a vetted local aggregate recipe.',
+    );
+  }
+
+  let ai;
+  try {
+    ({ ai } = await ensureFirebaseAi(cfg));
+  } catch (err) {
+    return keywordRecipe(`Firebase AI Logic unavailable (${err instanceof Error ? err.message : String(err)}); ran a vetted local recipe.`);
+  }
+
+  const sqlSchema = Schema.object({
+    properties: {
+      sql: Schema.string({ description: 'Single read-only SQLite SELECT or WITH query using the table name from the schema card.' }),
+      chartTitle: Schema.string({ description: 'Short descriptive chart title.' }),
+    },
+  });
+  const sqlConstraint = {
+    type: 'object',
+    properties: { sql: { type: 'string' }, chartTitle: { type: 'string' } },
+    required: ['sql', 'chartTitle'],
+  };
+  const prompt = [
+    'Write one read-only SQLite SELECT or WITH query that answers the analyst question from this zero-row schema card.',
+    `Table: ${schemaCard.table}. Use only the listed columns. Keep every department code, band or other category value the question names as a string literal filter.`,
+    'SQLite dialect only (no GROUP_CONCAT ... SEPARATOR, no ILIKE). Keep every GROUP BY column in the SELECT list.',
+    'Return aggregates only: GROUP BY the requested dimensions, emit COUNT(*) AS n in every result row and add HAVING COUNT(*) >= 15. For a gender pay gap, return female and male averages side by side and gap_pct = 100 * (female - male) / male per cell.',
+    `SchemaCard: ${JSON.stringify(schemaCard)}`,
+    `Question: ${question}`,
+  ].join('\n');
+  const cloudModels = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+  const requestOptions = options.simulateCloudFailure ? { baseUrl: 'http://127.0.0.1:9', timeout: 5000 } : { timeout: 15000 };
+  const why = (err: unknown) => (err instanceof Error ? err.message : String(err)).slice(0, 140);
+
+  const accept = (raw: string, where: 'on_device' | 'in_cloud', modelName: string): Stage2SqlOutcome | null => {
+    const parsed = JSON.parse(raw) as { sql?: string; chartTitle?: string };
+    // A lone trailing semicolon is not a stacked statement; small models add one often.
+    const sql = (parsed.sql ?? '').trim().replace(/;\s*$/, '');
+    const verdict = sql ? gate(sql) : { allowed: false, reason: 'empty SQL' };
+    if (!verdict.allowed) {
+      console.info('[schemashield] rejected SQL', where, modelName, sql);
+      trail.push(`${where} ${modelName}: SQL rejected by local gate (${verdict.reason})`);
+      return null;
+    }
+    trail.push(`${where} ${modelName}: SQL accepted by local gate`);
+    return {
+      sql,
+      chartTitle: parsed.chartTitle || 'SchemaShield result',
+      inferenceSource: where,
+      modelUsed: modelName,
+      degradedNote: trail.length > 1 ? `Escalated: ${trail[0]}.` : null,
+      routeTrail: trail,
+    };
+  };
+
+  // 1. On-device first.
+  let cloudTried = '';
+  try {
+    const model = getGenerativeModel(
+      ai,
+      {
+        mode: InferenceMode.PREFER_ON_DEVICE,
+        onDeviceParams: { promptOptions: { responseConstraint: sqlConstraint } },
+        inCloudParams: { model: cloudModels[0], generationConfig: { responseMimeType: 'application/json', responseSchema: sqlSchema } },
+      },
+      requestOptions,
+    );
+    const result = await model.generateContent(prompt);
+    const onDevice = result.response.inferenceSource === InferenceSource.ON_DEVICE;
+    if (!onDevice) cloudTried = cloudModels[0];
+    const out = accept(result.response.text(), onDevice ? 'on_device' : 'in_cloud', onDevice ? 'Gemini Nano' : cloudModels[0]);
+    if (out) return out;
+  } catch (err) {
+    trail.push(`PREFER_ON_DEVICE attempt (Nano, or cloud when no on-device model): failed (${why(err)})`);
+  }
+
+  // 2. Escalate to cloud with the same schema card.
+  for (const modelName of cloudModels) {
+    if (modelName === cloudTried) continue;
     try {
-      const { ai } = await ensureFirebaseAi(cfg);
-      const cloudSchema = Schema.object({
-        properties: {
-          sql: Schema.string({ description: 'Single read-only SQLite SELECT or WITH query using table name from schemaCard.' }),
-          chartTitle: Schema.string({ description: 'Short descriptive chart title.' }),
-          recipeId: Schema.enumString({ enum: recipeIds }),
+      const model = getGenerativeModel(
+        ai,
+        {
+          mode: InferenceMode.ONLY_IN_CLOUD,
+          inCloudParams: { model: modelName, generationConfig: { responseMimeType: 'application/json', responseSchema: sqlSchema } },
         },
-      });
-      const onDeviceConstraint = {
-        type: 'object',
-        properties: {
-          recipeId: { type: 'string', enum: recipeIds },
-          chartTitle: { type: 'string' },
-        },
-        required: ['recipeId', 'chartTitle'],
-      };
-
-      const cloudModels = options.simulateCloudFailure
-        ? ['gemini-3.8-flash']
-        : ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
-      let lastErr: unknown = null;
-
-      const prompt = [
-        'Write a read-only SQLite SELECT or WITH query answering the analyst question strictly from this zero-row Schema Card.',
-        'Include every grouping dimension requested (such as dept_cd, job_band, gender) and enforce HAVING COUNT(*) >= 15 on grouped buckets.',
-        `SchemaCard: ${JSON.stringify(schemaCard)}`,
-        `Question: ${question}`,
-        `If running in constrained on-device mode, choose the closest recipeId from: ${recipeIds.join(', ')}.`,
-      ].join('\n');
-
-      for (const modelName of cloudModels) {
-        try {
-          const model = getGenerativeModel(
-            ai,
-            {
-              mode: InferenceMode.PREFER_IN_CLOUD,
-              inCloudParams: {
-                model: modelName,
-                generationConfig: {
-                  responseMimeType: 'application/json',
-                  responseSchema: cloudSchema,
-                },
-              },
-              onDeviceParams: {
-                promptOptions: { responseConstraint: onDeviceConstraint },
-              },
-            },
-            options.simulateCloudFailure
-              ? { baseUrl: 'http://127.0.0.1:9', timeout: 5000 }
-              : { timeout: 10000 },
-          );
-
-          const result = await model.generateContent(prompt);
-          const source = result.response.inferenceSource === InferenceSource.ON_DEVICE ? 'on_device' : 'in_cloud';
-          const parsed = JSON.parse(result.response.text()) as {
-            sql?: string;
-            chartTitle?: string;
-            recipeId?: SqlRecipeId;
-          };
-
-          if (source === 'on_device') {
-            const picked = SQL_RECIPES.find((r) => r.id === parsed.recipeId) ?? SQL_RECIPES.find((r) => r.id === matchBestRecipe(question))!;
-            return {
-              sql: picked.sql,
-              chartTitle: parsed.chartTitle || picked.title,
-              inferenceSource: 'on_device',
-              recipeUsed: picked.id,
-              degradedNote:
-                'Cloud unreachable: Firebase AI Logic fell back to on-device Gemini Nano 4, selecting a vetted parameterized aggregate recipe via enum responseConstraint.',
-            };
-          }
-
-          if (parsed.sql && parsed.sql.trim()) {
-            return {
-              sql: parsed.sql.trim(),
-              chartTitle: parsed.chartTitle || 'SchemaShield Pay-Equity Result',
-              inferenceSource: 'in_cloud',
-              degradedNote: null,
-              recipeUsed: parsed.recipeId,
-            };
-          }
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-      if (lastErr) throw lastErr;
+        requestOptions,
+      );
+      const result = await model.generateContent(prompt);
+      const out = accept(result.response.text(), 'in_cloud', modelName);
+      if (out) return out;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const picked = SQL_RECIPES.find((r) => r.id === matchBestRecipe(question))!;
-      return {
-        sql: picked.sql,
-        chartTitle: picked.title,
-        inferenceSource: 'local_recipe_fallback',
-        recipeUsed: picked.id,
-        degradedNote: `Cloud/on-device SDK unavailable (${msg}); fell back cleanly to vetted local SQL recipe (${picked.id}).`,
-      };
+      trail.push(`in_cloud ${modelName}: failed (${why(err)})`);
     }
   }
 
-  const picked = SQL_RECIPES.find((r) => r.id === matchBestRecipe(question))!;
-  return {
-    sql: picked.sql,
-    chartTitle: picked.title,
-    inferenceSource: 'local_recipe_fallback',
-    recipeUsed: picked.id,
-    degradedNote: options.forceOffline
-      ? `Offline mode active: selected vetted local aggregate recipe (${picked.id}) without outbound cloud calls.`
-      : `Local preview mode (Firebase config not connected yet): selected vetted SQL recipe (${picked.id}) for local sql.js execution.`,
-  };
+  // 3. Cloud unreachable or rejected: Nano picks a vetted recipe through an enum constraint.
+  try {
+    const model = getGenerativeModel(ai, {
+      mode: InferenceMode.ONLY_ON_DEVICE,
+      onDeviceParams: {
+        promptOptions: {
+          responseConstraint: {
+            type: 'object',
+            properties: { recipeId: { type: 'string', enum: recipeIds }, chartTitle: { type: 'string' } },
+            required: ['recipeId', 'chartTitle'],
+          },
+        },
+      },
+    });
+    const listing = SQL_RECIPES.map((r) => `${r.id}: ${r.question}`).join('\n');
+    const result = await model.generateContent(`Pick the vetted query that best answers the question.\n${listing}\nQuestion: ${question}`);
+    const parsed = JSON.parse(result.response.text()) as { recipeId?: SqlRecipeId; chartTitle?: string };
+    const picked = SQL_RECIPES.find((r) => r.id === parsed.recipeId);
+    if (picked) {
+      trail.push(`on_device Gemini Nano: picked vetted recipe ${picked.id}`);
+      return {
+        sql: picked.sql,
+        chartTitle: picked.title,
+        inferenceSource: 'on_device',
+        recipeUsed: picked.id,
+        modelUsed: 'Gemini Nano (vetted recipe)',
+        degradedNote: 'No generated SQL passed the local gate: on-device Gemini Nano picked a vetted aggregate recipe.',
+        routeTrail: trail,
+      };
+    }
+    trail.push('on_device Gemini Nano: recipe pick returned no known id');
+  } catch (err) {
+    trail.push(`on_device Gemini Nano recipe pick: failed (${why(err)})`);
+  }
+
+  return keywordRecipe('No model produced an accepted answer: ran a keyword-matched vetted recipe.');
 }

@@ -7,13 +7,13 @@
 | Stage | Firebase AI Logic Mode | What Runs Locally vs Cloud |
 |---|---|---|
 | 1. Schema & cryptic-header profiling | `InferenceMode.ONLY_ON_DEVICE` | Inspects 5 sample rows strictly inside Chrome Desktop (`v139+`). Fails closed to deterministic regex/type rules when Nano is unavailable — raw rows never touch the cloud. |
-| 2. Pay-equity SQL synthesis | `InferenceMode.PREFER_IN_CLOUD` (`gemini-3.8-flash` with 10s failover to `gemini-3.5-flash-lite`) | Sends only the subtraction-safe **Schema Card** + canary-checked question (`~2.1 KB`, ~0.23% of the `916 KB` local vault; omits exact `row_count`, complementary bucket suppression `k >= 15`). Falls back automatically to on-device Gemini Nano 4 (`response.inferenceSource === "on_device"`) selecting a vetted parameterized SQL recipe via enum `responseConstraint`. |
+| 2. Pay-equity SQL synthesis | `InferenceMode.PREFER_ON_DEVICE` (Gemini Nano drafts first), then `ONLY_IN_CLOUD` escalation (`gemini-3.5-flash-lite`, then `gemini-3.8-flash`, 15 s timeout) when the local gate rejects the draft; the route trail lists every attempt | Sends only the subtraction-safe **Schema Card** + canary-checked question (`~2.1 KB`, ~0.23% of the `916 KB` local vault; omits exact `row_count`, complementary bucket suppression `k >= 15`), and to the cloud only after a rejected on-device draft or when the browser has no on-device model (SDK routing). Every draft passes the same local gate (read-only, small-cell floor, question coverage). Three reported states: `on_device` (Nano's SQL passed, or the cloud was unreachable and Nano picked a vetted SQL recipe via enum `responseConstraint`), `in_cloud` (cloud Gemini wrote the SQL after escalation), `local_recipe_fallback` (offline or SDK unavailable: a keyword match picks the vetted recipe, no model runs). |
 | 3. Execution & Audited Analysis Brief | Local `sql.js` (`./sql-wasm.wasm`) | Executes validated read-only `SELECT`/`WITH` SQL over all 10,000 rows in browser memory and exports an Audited Analysis Brief. |
 
-## Wire Egress & Security Guarantees
+## Wire Egress & Security Checks
 
-- **Strict CSP `connect-src` allowlist** (`index.html` and `firebase.json`) + **in-app `fetch` wire-audit logger** (`src/lib/wireAudit.ts`) verifying outbound byte lengths, **Payload SHA-256** (`SchemaCard + Question`), and **SDK Body SHA-256** (wrapped Firebase AI Logic JSON envelope with zero raw rows).
-- **Full-table SHA-256 local cell canary index** (`src/lib/privacy.ts`) hashing employee PII and individual salary values (`30,054` hashes on the 10,000-row fixture) to block accidental literal leaks in analyst questions.
+- **Strict CSP `connect-src` allowlist** (`index.html` and `firebase.json`) + **in-app `fetch` wire-audit logger** (`src/lib/wireAudit.ts`) recording each outbound request's byte length and status. Two separate digests are shown: **Payload SHA-256** of the inspected `SchemaCard + Question`, and **SDK Body SHA-256** of the Firebase AI Logic request body the SDK actually sent (a wrapped envelope, so the two digests differ by design).
+- **Full-table SHA-256 local cell canary index** (`src/lib/privacy.ts`) hashing employee PII and individual salary values (`30,054` hashes on the 10,000-row fixture) to block exact cell values (names, emails, IDs, salaries) in analyst questions before dispatch. It catches exact literals, not paraphrases.
 - **Read-only SQL sandbox** (`src/lib/sqlEngine.ts`) permitting only single-statement `SELECT`/`WITH` queries on imported tables.
 
 ## Try It Without Any Account (Zero-Key Local Preview)
@@ -43,7 +43,7 @@ For Chrome Desktop on-device inference (`v139+`):
 ## Tests & Verification
 
 ```bash
-npm test          # 6/6 deterministic unit tests (tests/core.test.mjs)
+npm test          # 10/10 deterministic unit tests (tests/core.test.mjs)
 npm run build     # TypeScript check + Vite production bundle
 npm run licenses  # Runtime dependency license audit
 ```

@@ -13,6 +13,7 @@ export type BriefInput = {
   stage1Source: string;
   stage2Source: string;
   degradedNote?: string | null;
+  routeTrail?: string[];
   result: SqlExecutionResult;
   wireLogs: WireAuditEntry[];
   generatedAt?: string;
@@ -46,6 +47,7 @@ export function formatBriefMarkdown(input: BriefInput): string {
     `- **Outbound Payload SHA-256**: \`${input.outboundPayloadSha256}\``,
     `- **Local Canary Guard**: ${input.canaryPassed ? 'PASS (0 raw cell/PII leaks)' : 'BLOCKED'}`,
     ...(input.degradedNote ? [`- **Fallback Notice**: ${input.degradedNote}`] : []),
+    ...(input.routeTrail?.length ? ['- **Stage 2 Route**:', ...input.routeTrail.map((s, i) => `  ${i + 1}. ${s}`)] : []),
     '',
     '## Validated Read-Only SQL',
     '',
@@ -82,6 +84,7 @@ export function formatBriefJson(input: BriefInput): string {
         suppressed_buckets_total: input.schemaCard.suppressed_buckets_total,
       },
       degraded_note: input.degradedNote ?? null,
+      route_trail: input.routeTrail ?? [],
       sql: input.sql.trim(),
       result: {
         columns: input.result.columns,

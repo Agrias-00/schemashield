@@ -35,7 +35,7 @@ import {
   type LocalCellIndex,
   type SchemaCard,
 } from './lib/privacy.ts';
-import { LocalSqlRunner, SQL_RECIPES, type SqlExecutionResult } from './lib/sqlEngine.ts';
+import { LocalSqlRunner, SQL_RECIPES, checkQuestionCoverage, type SqlExecutionResult } from './lib/sqlEngine.ts';
 import { installWireAudit, subscribeWireAudit, type WireAuditEntry } from './lib/wireAudit.ts';
 import {
   checkChromeNanoAvailability,
@@ -78,6 +78,8 @@ export default function App() {
   const [question, setQuestion] = useState<string>(SQL_RECIPES[0].question);
   const [stage2Source, setStage2Source] = useState<'in_cloud' | 'on_device' | 'local_recipe_fallback' | 'idle'>('idle');
   const [degradedNote, setDegradedNote] = useState<string | null>(null);
+  const [stage2Model, setStage2Model] = useState<string | null>(null);
+  const [routeTrail, setRouteTrail] = useState<string[]>([]);
   const [generatedSql, setGeneratedSql] = useState<string>(SQL_RECIPES[0].sql);
   const [chartTitle, setChartTitle] = useState<string>(SQL_RECIPES[0].title);
   const [sqlResult, setSqlResult] = useState<SqlExecutionResult | null>(null);
@@ -191,8 +193,20 @@ export default function App() {
     if (!dataset || !schemaCard || !canaryCheck.ok) return;
     setBusyStage2(true);
     setErrorMsg(null);
+    setSqlResult(null);
     try {
-      const outcome = await generateSqlHybrid(schemaCard, question, firebaseCfg, {
+      // Local gate for model-written SQL: it must answer the question and pass the read-only and small-cell checks on the real rows.
+      const gate = (sql: string) => {
+        const coverage = checkQuestionCoverage(sql, question, schemaCard.rounded_shares);
+        if (!coverage.allowed) return coverage;
+        try {
+          sqlRunner.executeReadOnly(sql);
+          return { allowed: true };
+        } catch (err) {
+          return { allowed: false, reason: err instanceof Error ? err.message : String(err) };
+        }
+      };
+      const outcome = await generateSqlHybrid(schemaCard, question, firebaseCfg, gate, {
         forceOffline,
         simulateCloudFailure,
       });
@@ -200,9 +214,9 @@ export default function App() {
       setChartTitle(outcome.chartTitle);
       setStage2Source(outcome.inferenceSource);
       setDegradedNote(outcome.degradedNote);
-
-      const res = sqlRunner.executeReadOnly(outcome.sql);
-      setSqlResult(res);
+      setStage2Model(outcome.modelUsed);
+      setRouteTrail(outcome.routeTrail);
+      setSqlResult(sqlRunner.executeReadOnly(outcome.sql));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -272,6 +286,7 @@ export default function App() {
             <span className="inline-flex items-center gap-1.5 font-medium text-[#1D4ED8]">
               <Cloud className="h-3.5 w-3.5" />
               Stage 2 SQL: <strong>{stage2Source}</strong>
+              {stage2Model && <span className="font-normal text-[#475569]">({stage2Model})</span>}
             </span>
             <span className="text-[#94A3B8]">/</span>
             <span className="inline-flex items-center gap-1.5 font-medium text-[#0F1B2D]">
@@ -341,7 +356,7 @@ export default function App() {
               <div className="flex items-center gap-2">
                 <Lock className="h-4 w-4 text-[#0F766E]" />
                 <h2 className="text-base font-semibold text-[#0F1B2D]">
-                  Local browser vault (0 rows leave Chrome)
+                  Local browser vault (raw rows stay in Chrome)
                 </h2>
               </div>
               <div className="flex items-center gap-2">
@@ -545,7 +560,7 @@ export default function App() {
                 {canaryCheck.ok ? (
                   <>
                     <CheckCircle2 className="h-4 w-4 shrink-0" />
-                    <span>Canary guard passed: zero raw cell literals or PII detected in outbound payload.</span>
+                    <span>Canary guard passed: no exact roster cell value (name, email, ID, salary) found in the outbound payload.</span>
                   </>
                 ) : (
                   <>
@@ -602,7 +617,7 @@ export default function App() {
                     <th className="px-2 py-1.5 font-medium">Method & Host</th>
                     <th className="px-2 py-1.5 font-medium">Bytes</th>
                     <th className="px-2 py-1.5 font-medium">Status</th>
-                    <th className="px-2 py-1.5 font-medium">SDK Body SHA-256</th>
+                    <th className="px-2 py-1.5 font-medium" title="Digest of the full request body the Firebase SDK sent (its JSON envelope around the Schema Card + Question), recorded separately from the Payload SHA-256 above; the two differ by design.">SDK Body SHA-256 (separate digest)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#DCE3EB] font-mono">
@@ -660,6 +675,7 @@ export default function App() {
                         stage1Source,
                         stage2Source,
                         degradedNote,
+                        routeTrail,
                         result: sqlResult,
                         wireLogs,
                       }),
@@ -685,6 +701,7 @@ export default function App() {
                         stage1Source,
                         stage2Source,
                         degradedNote,
+                        routeTrail,
                         result: sqlResult,
                         wireLogs,
                       }),
@@ -700,9 +717,18 @@ export default function App() {
             )}
           </div>
 
-          {degradedNote && (
-            <div className="mt-3 rounded-md border border-[#1D4ED8]/30 bg-[#EFF6FF] px-3 py-2 text-xs text-[#1E3A8A]">
-              {degradedNote}
+          {routeTrail.length > 0 && (
+            <div
+              className="mt-3 rounded-md border border-[#1D4ED8]/30 bg-[#EFF6FF] px-3 py-2 text-xs text-[#1E3A8A]"
+              aria-label="Stage 2 route trail"
+            >
+              <p className="font-medium">Stage 2 route (on-device first, cloud on rejection):</p>
+              <ol className="mt-1 list-decimal space-y-0.5 pl-5 font-mono">
+                {routeTrail.map((step, i) => (
+                  <li key={i}>{step}</li>
+                ))}
+              </ol>
+              {degradedNote && <p className="mt-1">{degradedNote}</p>}
             </div>
           )}
 

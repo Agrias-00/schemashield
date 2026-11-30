@@ -22,13 +22,15 @@ export function deriveChartSpec(sqlResult: SqlExecutionResult | null): ChartSpec
   if (!sqlResult || sqlResult.rows.length === 0) return null;
   const { columns, rows } = sqlResult;
 
-  // 1. Wide pay-gap result (female_avg + male_avg)
-  const fIdx = columns.indexOf('female_avg');
-  const mIdx = columns.indexOf('male_avg');
+  // 1. Wide pay-gap result: female/male average columns side by side. Model-written SQL names them freely
+  // (female_avg, female_avg_salary, avg_salary_female), so match by pattern, not one exact name.
+  const findCol = (re: RegExp) => columns.findIndex((c) => re.test(c.toLowerCase()));
+  const fIdx = findCol(/(^|_)female(_|$).*(avg|salary|pay)|(avg|salary|pay).*_female$/);
+  const mIdx = findCol(/(^|_)male(_|$).*(avg|salary|pay)|(avg|salary|pay).*_male$/);
   if (fIdx !== -1 && mIdx !== -1) {
     const deptIdx = columns.indexOf('dept_cd');
     const bandIdx = columns.indexOf('job_band');
-    const gapIdx = columns.indexOf('pay_gap_pct');
+    const gapIdx = findCol(/gap/);
     const labelFallbackIdx = columns.findIndex((c, i) => i !== fIdx && i !== mIdx && typeof rows[0][i] === 'string');
 
     const data: PayGapBarRow[] = rows.map((r, idx) => {

@@ -43,7 +43,8 @@ export const SQL_RECIPES: SqlRecipe[] = [
 )
 SELECT f.dept_cd, f.job_band, f.avg_salary AS female_avg, m.avg_salary AS male_avg,
        ROUND(100.0 * (f.avg_salary - m.avg_salary) / m.avg_salary, 2) AS pay_gap_pct,
-       f.vol_attrition_pct AS female_vol_attr_pct, m.vol_attrition_pct AS male_vol_attr_pct
+       f.vol_attrition_pct AS female_vol_attr_pct, m.vol_attrition_pct AS male_vol_attr_pct,
+       MIN(f.n, m.n) AS n
 FROM cell_pay f
 JOIN cell_pay m ON f.dept_cd = m.dept_cd AND f.job_band = m.job_band AND f.gender = 'F' AND m.gender = 'M'
 ORDER BY pay_gap_pct ASC`,
@@ -93,7 +94,7 @@ ORDER BY job_band`,
     id: 'LONG_TENURE_COMP',
     title: 'Long-tenure (>=36 months) compensation by band',
     question: 'Compare average base salary by job band for employees with at least 36 months of tenure.',
-    sql: `SELECT job_band, COUNT(*) AS n_long_tenure, ROUND(AVG(col_04), 2) AS avg_salary
+    sql: `SELECT job_band, COUNT(*) AS n, ROUND(AVG(col_04), 2) AS avg_salary
 FROM hr_comp_roster
 WHERE tenure_mo >= 36
 GROUP BY job_band
@@ -122,6 +123,76 @@ export function validateReadOnlySql(sql: string, allowedTables: Set<string>): Sq
       return { allowed: false, reason: `Unknown or unauthorized table reference: ${r}` };
     }
   }
+  return { allowed: true };
+}
+
+export const SMALL_CELL_FLOOR = 15;
+
+// Heuristic answer check for model-written SQL before it is accepted: every category value the question
+// names (dept codes, bands) must appear as a string literal, and a pay-gap or attrition question must touch
+// the column that carries it. It catches a query that answers a different question; it does not prove correctness.
+export function checkQuestionCoverage(
+  sql: string,
+  question: string,
+  categoryValues: Record<string, Record<string, string>>,
+): SqlValidationResult {
+  const literals = new Set([...sql.matchAll(/'((?:[^']|'')*)'/g)].map((m) => m[1].replace(/''/g, "'")));
+  for (const [col, shares] of Object.entries(categoryValues)) {
+    for (const value of Object.keys(shares)) {
+      if (value.length < 2) continue;
+      const named = new RegExp(`(^|[^A-Za-z0-9_])${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^A-Za-z0-9_])`).test(question);
+      if (named && !literals.has(value)) {
+        return { allowed: false, reason: `question names ${col} = ${value} but the SQL never filters or groups on it` };
+      }
+    }
+  }
+  const q = question.toLowerCase();
+  if (/\b(gap|gender|equity)\b/.test(q) && !/\bgender\b/i.test(sql)) {
+    return { allowed: false, reason: 'question asks about a gender pay gap but the SQL never uses gender' };
+  }
+  if (/\battrition|separation/.test(q) && !/\btermination_type\b/i.test(sql)) {
+    return { allowed: false, reason: 'question asks about attrition but the SQL never uses termination_type' };
+  }
+  return { allowed: true };
+}
+
+export class SmallCellError extends Error {}
+
+const normSql = (s: string) => s.replace(/\s+/g, ' ').trim().replace(/;+$/, '');
+const VETTED_SQL = new Set(SQL_RECIPES.map((r) => normSql(r.sql)));
+
+// Generated SQL may only return aggregates: it must GROUP BY, emit COUNT(*) AS n, and every result row
+// must cover at least SMALL_CELL_FLOOR employees. Vetted recipes skip the text checks but not the row floor.
+// This is a guard on model output, not a formal k-anonymity proof.
+export function checkSmallCellFloor(
+  sql: string,
+  result: Pick<SqlExecutionResult, 'columns' | 'rows'>,
+  k = SMALL_CELL_FLOOR,
+): SqlValidationResult {
+  if (!VETTED_SQL.has(normSql(sql))) {
+    // Blank string literals first so keywords hidden inside quotes do not satisfy the checks.
+    const code = sql.replace(/'(?:[^']|'')*'/g, "''");
+    if (!/\bGROUP\s+BY\b/i.test(code)) return { allowed: false, reason: 'Generated SQL must aggregate with GROUP BY' };
+    if (!/\bCOUNT\s*\(\s*\*\s*\)\s+AS\s+n\b/i.test(code)) {
+      return { allowed: false, reason: 'Generated SQL must emit COUNT(*) AS n per result row' };
+    }
+    // A row of bare counts is unreadable: at least one grouping column must reach the result.
+    const grouped = [...code.matchAll(/\bGROUP\s+BY\s+([\s\S]+?)(?=\bHAVING\b|\bORDER\b|\bLIMIT\b|\)|$)/gi)]
+      .flatMap((m) => m[1].split(',').map((e) => e.trim().split('.').pop()!.toLowerCase()));
+    // A grouped column may reach the result under an alias (job_band AS band) or by position (GROUP BY 1).
+    const shown = new Set(grouped);
+    for (const g of grouped) {
+      for (const m of code.matchAll(new RegExp(`\\b${g.replace(/\W/g, '')}\\s+AS\\s+(\\w+)`, 'gi'))) shown.add(m[1].toLowerCase());
+    }
+    const positional = grouped.some((g) => /^\d+$/.test(g));
+    if (!positional && !result.columns.some((c) => c.toLowerCase() !== 'n' && shown.has(c.toLowerCase()))) {
+      return { allowed: false, reason: 'Result must show the column it groups by' };
+    }
+  }
+  const nIdx = result.columns.findIndex((c) => c.toLowerCase() === 'n');
+  if (nIdx < 0) return { allowed: false, reason: 'Result has no n column' };
+  const small = result.rows.find((row) => typeof row[nIdx] !== 'number' || (row[nIdx] as number) < k);
+  if (small) return { allowed: false, reason: `A result row covers fewer than ${k} employees` };
   return { allowed: true };
 }
 
@@ -175,13 +246,13 @@ export class LocalSqlRunner {
     const t0 = performance.now();
     const res = this.db.exec(sql);
     const elapsedMs = Number((performance.now() - t0).toFixed(2));
-    if (!res.length) {
-      return { columns: [], rows: [], elapsedMs };
+    const out: SqlExecutionResult = res.length
+      ? { columns: res[0].columns, rows: res[0].values, elapsedMs }
+      : { columns: [], rows: [], elapsedMs };
+    const floor = checkSmallCellFloor(sql, out);
+    if (!floor.allowed) {
+      throw new SmallCellError(floor.reason ?? 'Small-cell guard blocked the result');
     }
-    return {
-      columns: res[0].columns,
-      rows: res[0].values,
-      elapsedMs,
-    };
+    return out;
   }
 }

@@ -9,7 +9,7 @@ import {
   inferDeterministicColumnMeta,
   sha256HexSync,
 } from '../src/lib/privacy.ts';
-import { SQL_RECIPES, validateReadOnlySql } from '../src/lib/sqlEngine.ts';
+import { SQL_RECIPES, validateReadOnlySql, checkSmallCellFloor, checkQuestionCoverage } from '../src/lib/sqlEngine.ts';
 import { formatBriefJson, formatBriefMarkdown } from '../src/lib/briefExport.ts';
 import { deriveChartSpec } from '../src/lib/chartData.ts';
 
@@ -165,4 +165,52 @@ test('deriveChartSpec handles wide pay-gap, long gender auto-pivot, and single-m
     assert.equal(single.metricLabel, 'avg_monthly_comp');
     assert.equal(single.data.length, 2);
   }
+});
+
+test('small-cell guard rejects row-level or under-15 results from generated SQL and passes vetted recipes', () => {
+  const ok = { columns: ['dept_cd', 'n', 'avg_salary'], rows: [['ENG_CORE', 412, 7100], ['SALES_EMEA', 15, 6400]] };
+  assert.equal(checkSmallCellFloor('SELECT dept_cd, COUNT(*) AS n, AVG(col_04) AS avg_salary FROM hr_comp_roster GROUP BY dept_cd HAVING COUNT(*) >= 15', ok).allowed, true);
+  const rowLevel = { columns: ['emp_id', 'col_04'], rows: [['E00001', 7300]] };
+  assert.equal(checkSmallCellFloor('SELECT emp_id, col_04 FROM hr_comp_roster LIMIT 5', rowLevel).allowed, false, 'row-level SELECT must be blocked');
+  const tiny = { columns: ['dept_cd', 'n'], rows: [['ENG_CORE', 412], ['DATA_LAB', 3]] };
+  assert.equal(checkSmallCellFloor('SELECT dept_cd, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd', tiny).allowed, false, 'a 3-person bucket must be blocked');
+  const faked = { columns: ['emp_id', 'n'], rows: [['E00001', 15]] };
+  assert.equal(checkSmallCellFloor('SELECT emp_id, 15 AS n FROM hr_comp_roster', faked).allowed, false, 'n must come from COUNT(*) with GROUP BY');
+  const literalTrick = "SELECT emp_id, col_04, 15 AS n FROM hr_comp_roster WHERE 'COUNT(*) AS n GROUP BY' <> ''";
+  assert.equal(checkSmallCellFloor(literalTrick, { columns: ['emp_id', 'col_04', 'n'], rows: [['E1', 7000, 15]] }).allowed, false, 'keywords inside string literals do not count');
+  for (const r of SQL_RECIPES) {
+    assert.equal(checkSmallCellFloor(r.sql, { columns: ['g', 'n'], rows: [['a', 20]] }).allowed, true, `vetted recipe ${r.id} passes with large cells`);
+    assert.equal(checkSmallCellFloor(r.sql, { columns: ['g', 'n'], rows: [['a', 3]] }).allowed, false, `vetted recipe ${r.id} still obeys the row floor`);
+  }
+});
+
+test('deriveChartSpec pairs model-named female/male salary columns', () => {
+  const spec = deriveChartSpec({ columns: ['dept_cd', 'job_band', 'female_avg_salary', 'male_avg_salary', 'gap_pct', 'n'], rows: [['ENG_CORE', 'L5', 7516035.58, 8258604.51, -8.99, 487]] });
+  assert.equal(spec.mode, 'paygap');
+  assert.equal(spec.data[0].gapPct, -8.99);
+  assert.equal(spec.data[0].maleAvg, 8258604.51);
+});
+
+test('small-cell gate rejects a result that drops its grouping column', () => {
+  const sql = "SELECT COUNT(*) AS n FROM hr_comp_roster WHERE termination_type = 'VOLUNTARY' GROUP BY dept_cd";
+  assert.match(checkSmallCellFloor(sql, { columns: ['n'], rows: [[218], [236]] }).reason, /groups by/);
+  const labelled = "SELECT dept_cd, COUNT(*) AS n FROM hr_comp_roster GROUP BY dept_cd";
+  assert.equal(checkSmallCellFloor(labelled, { columns: ['dept_cd', 'n'], rows: [['ENG_CORE', 218]] }).allowed, true);
+  const aliased = "SELECT job_band AS band, COUNT(*) AS n FROM hr_comp_roster GROUP BY job_band";
+  assert.equal(checkSmallCellFloor(aliased, { columns: ['band', 'n'], rows: [['L4', 2534]] }).allowed, true, 'an aliased group column counts');
+  const positional = "SELECT job_band, COUNT(*) AS n FROM hr_comp_roster GROUP BY 1";
+  assert.equal(checkSmallCellFloor(positional, { columns: ['job_band', 'n'], rows: [['L4', 2534]] }).allowed, true, 'GROUP BY position counts');
+});
+
+test('question coverage gate rejects SQL that drops named cohorts or the asked metric', () => {
+  const shares = { dept_cd: { ENG_CORE: '30%', SALES_EMEA: '20%' }, job_band: { L4: '25%', L5: '25%' }, gender: { F: '50%', M: '50%' } };
+  const q = 'Measure within-band gender pay gap across ENG_CORE and SALES_EMEA (L4 and L5).';
+  const pooled = "SELECT job_band, gender, COUNT(*) AS n, AVG(col_04) FROM t WHERE job_band IN ('L4','L5') GROUP BY job_band, gender";
+  assert.equal(checkQuestionCoverage(pooled, q, shares).allowed, false);
+  const noGender = "SELECT dept_cd, job_band, COUNT(*) AS n FROM t WHERE dept_cd IN ('ENG_CORE','SALES_EMEA') AND job_band IN ('L4','L5') GROUP BY dept_cd, job_band";
+  assert.match(checkQuestionCoverage(noGender, q, shares).reason, /gender/);
+  const good = "SELECT dept_cd, job_band, gender, COUNT(*) AS n FROM t WHERE dept_cd IN ('ENG_CORE','SALES_EMEA') AND job_band IN ('L4','L5') GROUP BY dept_cd, job_band, gender";
+  assert.equal(checkQuestionCoverage(good, q, shares).allowed, true);
+  // the vetted hero recipe passes its own question
+  assert.equal(checkQuestionCoverage(SQL_RECIPES[0].sql, SQL_RECIPES[0].question, shares).allowed, true);
 });
